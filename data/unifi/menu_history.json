@@ -16315,5 +16315,103 @@
         }
       ]
     }
+  },
+  "2026-12-07": {
+    "date": "2026-12-07",
+    "Pranzo": {
+      "Insalatone": [
+        {
+          "name": "INSALATONA",
+          "link": "https://canteen.dsutoscana.cloud/menu#cbp=https://canteen.dsutoscana.cloud/piatto/510-insalatona/2/3/1796641200",
+          "available_at": [
+            "Mensa Calamandrei"
+          ]
+        }
+      ],
+      "Primi Piatti": [
+        {
+          "name": "PASSATO DI VERDURE BIO",
+          "link": "https://canteen.dsutoscana.cloud/menu#cbp=https://canteen.dsutoscana.cloud/piatto/255-passato-di-verdure-bio/2/3/1796641200",
+          "available_at": [
+            "Mensa Calamandrei"
+          ]
+        },
+        {
+          "name": "PASTA POMODORO",
+          "link": "https://canteen.dsutoscana.cloud/menu#cbp=https://canteen.dsutoscana.cloud/piatto/353-pasta-pomodoro/2/3/1796641200",
+          "available_at": [
+            "Mensa Calamandrei"
+          ]
+        },
+        {
+          "name": "PASTA SALSICCIA E CIPOLLA",
+          "link": "https://canteen.dsutoscana.cloud/menu#cbp=https://canteen.dsutoscana.cloud/piatto/75-pasta-salsiccia-e-cipolla/2/3/1796641200",
+          "available_at": [
+            "Mensa Calamandrei"
+          ]
+        },
+        {
+          "name": "RISOTTO ALLA PARMIGIANA",
+          "link": "https://canteen.dsutoscana.cloud/menu#cbp=https://canteen.dsutoscana.cloud/piatto/128-risotto-alla-parmigiana/2/3/1796641200",
+          "available_at": [
+            "Mensa Calamandrei"
+          ]
+        }
+      ],
+      "Secondi Piatti": [
+        {
+          "name": "FETTINA DI POLLO ALLA PIASTRA",
+          "link": "https://canteen.dsutoscana.cloud/menu#cbp=https://canteen.dsutoscana.cloud/piatto/365-fettina-di-pollo-alla-piastra/2/3/1796641200",
+          "available_at": [
+            "Mensa Calamandrei"
+          ]
+        },
+        {
+          "name": "FRITTATA DI PATATE",
+          "link": "https://canteen.dsutoscana.cloud/menu#cbp=https://canteen.dsutoscana.cloud/piatto/211-frittata-di-patate/2/3/1796641200",
+          "available_at": [
+            "Mensa Calamandrei"
+          ]
+        },
+        {
+          "name": "MINIBURGER QUINOA E SEMI DI LINO",
+          "link": "https://canteen.dsutoscana.cloud/menu#cbp=https://canteen.dsutoscana.cloud/piatto/544-miniburger-quinoa-e-semi-di-lino/2/3/1796641200",
+          "available_at": [
+            "Mensa Calamandrei"
+          ]
+        },
+        {
+          "name": "PIATTO FREDDO",
+          "link": "https://canteen.dsutoscana.cloud/menu#cbp=https://canteen.dsutoscana.cloud/piatto/1690-piatto-freddo/2/3/1796641200",
+          "available_at": [
+            "Mensa Calamandrei"
+          ]
+        }
+      ],
+      "Contorni": [
+        {
+          "name": "FAGIOLINI AL VAPORE",
+          "link": "https://canteen.dsutoscana.cloud/menu#cbp=https://canteen.dsutoscana.cloud/piatto/731-fagiolini-al-vapore/2/3/1796641200",
+          "available_at": [
+            "Mensa Calamandrei"
+          ]
+        },
+        {
+          "name": "INSALATA MISTA",
+          "link": "https://canteen.dsutoscana.cloud/menu#cbp=https://canteen.dsutoscana.cloud/piatto/319-insalata-mista/2/3/1796641200",
+          "available_at": [
+            "Mensa Calamandrei"
+          ]
+        },
+        {
+          "name": "PATATE ROSTIES",
+          "link": "https://canteen.dsutoscana.cloud/menu#cbp=https://canteen.dsutoscana.cloud/piatto/623-patate-rosties/2/3/1796641200",
+          "available_at": [
+            "Mensa Calamandrei"
+          ]
+        }
+      ]
+    },
+    "Cena": {}
   }
 }
