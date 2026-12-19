@@ -9,7 +9,7 @@ import time
 from datetime import datetime, time as dt_time, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import quote, urlparse
+from urllib.parse import urlparse
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -426,11 +426,8 @@ _SYNCED_USERS_TS: Dict[int, float] = {}
 _USER_SYNC_TTL_SECONDS = int(os.environ.get("USER_SYNC_TTL_SECONDS", "86400"))
 _USER_SYNC_RETRY_SECONDS = 300
 _BG_TASKS: set = set()
-_DISH_DETAILS_CACHE: Dict[Tuple[str, str], Tuple[float, Optional[Dict[str, Any]]]] = {}
 _DISH_TOKEN_MAP: Dict[str, str] = {}
 _DISH_ID_TO_NAME: Dict[str, str] = {}
-_DISH_CACHE_TTL_SECONDS = int(os.environ.get("DISH_CACHE_TTL_SECONDS", "86400"))
-_DISH_CACHE_MAX_SIZE = int(os.environ.get("DISH_CACHE_MAX_SIZE", "400"))
 _DISH_TOKEN_MAX_SIZE = int(os.environ.get("DISH_TOKEN_MAX_SIZE", "600"))
 _DATA_RETRY_COOLDOWN_SECONDS = int(os.environ.get("DATA_RETRY_COOLDOWN_SECONDS", "30"))
 _LAST_DATA_REFRESH_TS: float = 0.0
@@ -443,9 +440,8 @@ _data_refresh_task: Optional[asyncio.Task] = None
 
 
 def invalidate_data_caches() -> None:
-    """Invalida tutte le cache condivise (UI renderizzata e dettagli piatti) quando cambiano i dati."""
+    """Invalida la cache condivisa della UI renderizzata quando cambiano i dati."""
     _UI_CACHE.clear()
-    _DISH_DETAILS_CACHE.clear()
 
 
 def _ui_cache_get(key: Tuple[Any, ...]) -> Optional[Tuple[list, str, Optional[InlineKeyboardMarkup]]]:
@@ -465,17 +461,11 @@ CANTEENS_FULL: List[Dict[str, Any]] = []
 CANTEENS: Dict[str, str] = {}
 FESTE: Dict[str, Any] = {}
 RATES: List[Dict[str, Any]] = []
-INGREDIENTS_CATALOG: Dict[str, Dict[str, Any]] = {}
-RECIPE_INGREDIENTS: Dict[str, List[str]] = {}
-_DISH_NAME_TO_RECIPE: Dict[str, str] = {}
-_DISH_ID_TO_RECIPE: Dict[str, str] = {}
 
 
 def _index_menu_dish_ids(menu_data: Dict[str, Any]) -> None:
-    """Indicizza le mappe dsu_piatto_id/nome -> recipe_code per callback e lookup ingredienti in RAM."""
+    """Indicizza la mappa dsu_piatto_id -> nome piatto per callback compatti e affidabili."""
     _DISH_ID_TO_NAME.clear()
-    _DISH_NAME_TO_RECIPE.clear()
-    _DISH_ID_TO_RECIPE.clear()
     for day_menu in menu_data.values():
         if not isinstance(day_menu, dict):
             continue
@@ -491,64 +481,17 @@ def _index_menu_dish_ids(menu_data: Dict[str, Any]) -> None:
                         continue
                     d_name = str(d.get("name") or "").strip().upper()
                     dsu_id = d.get("dsu_piatto_id")
-                    recipe_code = str(d.get("recipe_code") or "").strip().upper()
                     if dsu_id is not None and d_name:
                         _DISH_ID_TO_NAME[str(dsu_id)] = d_name
-                    if recipe_code:
-                        if d_name:
-                            _DISH_NAME_TO_RECIPE[d_name] = recipe_code
-                        if dsu_id is not None:
-                            _DISH_ID_TO_RECIPE[str(dsu_id)] = recipe_code
-
-
-def get_local_dish_ingredients(
-    recipe_code: Optional[str] = None,
-    dish_name: Optional[str] = None,
-    dish_id: Optional[Any] = None,
-    lang: str = DEFAULT_LANG,
-) -> List[Dict[str, Any]]:
-    """Risolve istantaneamente gli ingredienti dalla cache RAM senza chiamare il Worker."""
-    if not INGREDIENTS_CATALOG or not RECIPE_INGREDIENTS:
-        return []
-    lang_norm = resolve_lang(lang)
-    code = str(recipe_code or "").strip().upper()
-    if not code and dish_id is not None:
-        code = _DISH_ID_TO_RECIPE.get(str(dish_id).strip(), "")
-    if not code and dish_name:
-        code = _DISH_NAME_TO_RECIPE.get(str(dish_name).strip().upper(), "")
-    if not code:
-        return []
-    ing_codes = RECIPE_INGREDIENTS.get(code)
-    if not ing_codes:
-        return []
-    out: List[Dict[str, Any]] = []
-    for ic in ing_codes:
-        meta = INGREDIENTS_CATALOG.get(ic)
-        if not isinstance(meta, dict):
-            continue
-        name = meta.get("en") if lang_norm == "en" else meta.get("it")
-        if not name:
-            name = meta.get("it") or meta.get("en") or ic
-        out.append({
-            "code": ic,
-            "name": str(name),
-            "has_allergen": bool(meta.get("a")),
-            "has_datasheet": bool(meta.get("d")),
-        })
-    return out
 
 
 def _make_dish_refresh_callback(
     dish_name: str,
-    dish_details: Optional[Dict[str, Any]] = None,
     dish_id: Optional[Any] = None,
 ) -> str:
     """Costruisce un callback_data <= 64 byte per aggiornare la scheda piatto senza troncamenti."""
-    resolved_id = dish_id
-    if resolved_id is None and isinstance(dish_details, dict):
-        resolved_id = dish_details.get("dsu_piatto_id")
-    if resolved_id is not None:
-        id_str = str(resolved_id).strip()
+    if dish_id is not None:
+        id_str = str(dish_id).strip()
         if id_str and id_str.isdigit():
             _prune_cache(_DISH_ID_TO_NAME, _DISH_TOKEN_MAX_SIZE)
             _DISH_ID_TO_NAME[id_str] = dish_name.strip().upper()
@@ -585,8 +528,8 @@ def seconds_until_next_refresh(
 
 
 async def refresh_data_from_worker(force: bool = False, bypass_ttl: bool = False) -> bool:
-    """Aggiorna menu/mense/feste/tariffe/ingredienti dal Cloudflare Worker (/api/bootstrap)."""
-    global MENU, CANTEENS_FULL, CANTEENS, FESTE, RATES, INGREDIENTS_CATALOG, RECIPE_INGREDIENTS
+    """Aggiorna menu/mense/feste/tariffe dal Cloudflare Worker (/api/bootstrap)."""
+    global MENU, CANTEENS_FULL, CANTEENS, FESTE, RATES
     global _LAST_DATA_REFRESH_TS, _LAST_DATA_REFRESH_DATE, _LAST_DATA_ATTEMPT_TS, _LAST_DATA_ETAG, _DATA_VERSION
 
     if not ENABLE_WORKER_API:
@@ -640,10 +583,6 @@ async def refresh_data_from_worker(force: bool = False, bypass_ttl: bool = False
             FESTE = payload["feste"]
         if isinstance(payload.get("rates"), list):
             RATES = payload["rates"]
-        if isinstance(payload.get("ingredients_catalog"), dict):
-            INGREDIENTS_CATALOG = payload["ingredients_catalog"]
-        if isinstance(payload.get("recipe_ingredients"), dict):
-            RECIPE_INGREDIENTS = payload["recipe_ingredients"]
         if etag:
             _LAST_DATA_ETAG = etag
         _LAST_DATA_REFRESH_TS = now_mono
@@ -712,62 +651,6 @@ async def stop_data_refresh_task() -> None:
             await task
         except asyncio.CancelledError:
             pass
-
-
-async def fetch_dish_details_from_worker(
-    dish_name_or_id: str,
-    lang: str = DEFAULT_LANG,
-    timeout: float = 2.0,
-) -> Optional[Dict[str, Any]]:
-    """Recupera ingredienti e flag allergeni dal Worker (/api/dish/:id) con cache RAM limitata."""
-    key_raw = str(dish_name_or_id or "").strip()
-    if not key_raw:
-        return None
-    lang_norm = resolve_lang(lang)
-    # Risolve prima dalla cache ingredienti scaricata col bootstrap (zero richieste HTTP extra)
-    local_code = key_raw.upper() if key_raw.upper() in RECIPE_INGREDIENTS else None
-    local_ings = get_local_dish_ingredients(
-        recipe_code=local_code,
-        dish_name=key_raw if not key_raw.isdigit() else None,
-        dish_id=key_raw if key_raw.isdigit() else None,
-        lang=lang_norm,
-    )
-    if local_ings:
-        resolved_name = _DISH_ID_TO_NAME.get(key_raw) if key_raw.isdigit() else None
-        return {
-            "dsu_piatto_id": int(key_raw) if key_raw.isdigit() else None,
-            "name_it": resolved_name or key_raw.upper(),
-            "ingredients": local_ings,
-        }
-
-    if not ENABLE_WORKER_API:
-        return None
-    cache_key = (key_raw.upper(), lang_norm)
-    now_mono = time.monotonic()
-    cached = _DISH_DETAILS_CACHE.get(cache_key)
-    if cached and (now_mono - cached[0]) < _DISH_CACHE_TTL_SECONDS:
-        return cached[1]
-
-    try:
-        client = get_http_client()
-        resp = await client.get(
-            f"{CLOUDFLARE_WORKER_URL}/api/dish/{quote(key_raw, safe='')}",
-            params={"lang": lang_norm},
-            headers=get_worker_headers(),
-            timeout=timeout,
-        )
-        if resp.status_code == 200:
-            data = resp.json()
-            dish_obj = data.get("dish") if data.get("ok") else None
-            _prune_cache(_DISH_DETAILS_CACHE, _DISH_CACHE_MAX_SIZE)
-            _DISH_DETAILS_CACHE[cache_key] = (now_mono, dish_obj)
-            return dish_obj
-        if resp.status_code == 404:
-            _prune_cache(_DISH_DETAILS_CACHE, _DISH_CACHE_MAX_SIZE)
-            _DISH_DETAILS_CACHE[cache_key] = (now_mono, None)
-    except Exception as e:
-        logger.debug(f"Fetch /api/dish/{key_raw} fallito: {e}")
-    return None
 
 
 async def get_user_lang(
@@ -957,22 +840,64 @@ def get_canteen_meal_availability(canteen_id: str, date_obj) -> Tuple[bool, bool
     return has_lunch, has_dinner
 
 
-def get_future_closures_text(canteen_id: str, target_date, lang: str = DEFAULT_LANG) -> str:
-    """Restituisce eventuale avviso localizzato di chiusura futura per festività."""
+def get_holiday_note(canteen_id: str, date_obj, lang: str = DEFAULT_LANG) -> str:
+    """Restituisce eventuale nota localizzata su chiusure/aperture straordinarie per la data."""
+    lang_norm = resolve_lang(lang)
     for f_period in FESTE.get(canteen_id, []):
         try:
             start_date = datetime.strptime(f_period["start_date"], "%Y-%m-%d").date()
             end_date = datetime.strptime(f_period["end_date"], "%Y-%m-%d").date()
-            if start_date > target_date and f_period.get("status") == "closed":
-                return t(
-                    "menu.future_closure",
-                    lang,
-                    start=start_date.strftime("%d/%m"),
-                    end=end_date.strftime("%d/%m"),
-                )
+            if start_date <= date_obj <= end_date:
+                note = f_period.get("note_en") if lang_norm == "en" else f_period.get("note_it")
+                return str(note or f_period.get("note_it") or f_period.get("note_en") or "").strip()
         except Exception:
             continue
     return ""
+
+
+def get_future_closures_text(canteen_id: str, target_date, lang: str = DEFAULT_LANG) -> str:
+    """Restituisce gli avvisi localizzati sulle chiusure/variazioni attive o future per la mensa."""
+    lang_norm = resolve_lang(lang)
+    lines: List[str] = []
+    for f_period in FESTE.get(canteen_id, []):
+        try:
+            start_date = datetime.strptime(f_period["start_date"], "%Y-%m-%d").date()
+            end_date = datetime.strptime(f_period["end_date"], "%Y-%m-%d").date()
+            if end_date < target_date:
+                continue
+            status = f_period.get("status", "normal")
+            note = str(
+                (f_period.get("note_en") if lang_norm == "en" else f_period.get("note_it"))
+                or f_period.get("note_it")
+                or f_period.get("note_en")
+                or ""
+            ).strip()
+            if status == "closed":
+                if start_date == end_date:
+                    label = (
+                        f"Chiusa il {start_date.strftime('%d/%m')}"
+                        if lang_norm == "it"
+                        else f"Closed on {start_date.strftime('%d/%m')}"
+                    )
+                else:
+                    label = t(
+                        "menu.future_closure",
+                        lang_norm,
+                        start=start_date.strftime("%d/%m"),
+                        end=end_date.strftime("%d/%m"),
+                    )
+                if note:
+                    label = f"{label} ({note})"
+                lines.append(label)
+            elif note:
+                if start_date == end_date:
+                    date_txt = start_date.strftime("%d/%m")
+                else:
+                    date_txt = f"{start_date.strftime('%d/%m')}-{end_date.strftime('%d/%m')}"
+                lines.append(f"{date_txt}: {note}")
+        except Exception:
+            continue
+    return "\n".join(lines)
 
 
 def get_rates_for_isee(isee_value: float) -> Optional[Dict[str, Any]]:
@@ -1701,32 +1626,6 @@ def _format_menu_fallback_text(
     return "\n".join(lines)
 
 
-def _build_ingredients_table_block(
-    ingredients: List[Dict[str, Any]],
-    lang_norm: str,
-) -> Tuple[Dict[str, Any], List[str]]:
-    """Costruisce la tabella Rich condivisa degli ingredienti (INGREDIENTE | NOTE) e le righe fallback."""
-    ing_rows: List[List[Dict[str, Any]]] = [[
-        {"text": t("dish.col_ingredient", lang_norm), "is_header": True, "align": "left"},
-        {"text": t("dish.col_notes", lang_norm), "is_header": True, "align": "center"},
-    ]]
-    fb_ing_lines: List[str] = []
-    for ing in ingredients:
-        ing_name = str(ing.get("name") or "").strip()
-        flags: List[str] = []
-        if ing.get("has_allergen"):
-            flags.append(t("dish.flag_allergen", lang_norm))
-        if ing.get("has_datasheet"):
-            flags.append(t("dish.flag_datasheet", lang_norm))
-        note_label = ", ".join(flags) if flags else t("dish.flag_none", lang_norm)
-        ing_rows.append([
-            {"text": ing_name, "align": "left"},
-            {"text": note_label, "align": "center"},
-        ])
-        fb_ing_lines.append(f"{ing_name} ({note_label})" if flags else ing_name)
-    return {"type": "table", "cells": ing_rows}, fb_ing_lines
-
-
 def build_canteen_rich_message(
     canteen_id: str,
     date_str: str,
@@ -1760,10 +1659,12 @@ def build_canteen_rich_message(
         date_pretty = date_str
 
     is_closed = False
+    day_note = ""
     if not is_all:
         try:
             date_obj = datetime.strptime(date_str, "%Y-%m-%d").date()
             status = get_holiday_status(canteen_id, date_obj)
+            day_note = get_holiday_note(canteen_id, date_obj, lang_norm)
             if (
                 status == "closed"
                 or (status == "lunch_only" and meal_type_clean.lower() == "cena")
@@ -1776,8 +1677,10 @@ def build_canteen_rich_message(
     blocks: list = [
         {"type": "heading", "size": 1, "text": header_title},
         {"type": "paragraph", "text": f"{date_pretty} | {meal_label.upper()}"},
-        {"type": "divider"},
     ]
+    if day_note and not is_closed:
+        blocks.append(_rich_blockquote(day_note))
+    blocks.append({"type": "divider"})
 
     day_menu = MENU.get(date_str)
     meal_menu = day_menu.get(meal_type_clean) if isinstance(day_menu, dict) else None
@@ -1788,7 +1691,6 @@ def build_canteen_rich_message(
         blocks.append({"type": "paragraph", "text": t("menu.no_data_date", lang_norm)})
     else:
         has_any_dish = False
-        has_any_ingredients = False
         active_canteens = _get_active_canteens(meal_menu) if is_all else set()
         cat_order = ["Salati", "Primi Piatti", "Secondi Piatti", "Contorni", "Insalatone"]
         all_cats = cat_order + [c for c in meal_menu.keys() if c not in cat_order]
@@ -1815,65 +1717,42 @@ def build_canteen_rich_message(
                 "text": localize_course_name(cat, lang_norm).upper(),
             })
 
-            pending_plain: List[Any] = []
-
-            def _flush_pending_plain() -> None:
-                if not pending_plain:
-                    return
-                if any(isinstance(el, dict) for el in pending_plain):
-                    elements: List[Any] = []
-                    for idx_p, el in enumerate(pending_plain):
-                        if idx_p > 0:
-                            elements.append("\n")
-                        elements.append(el)
-                    blocks.append({"type": "paragraph", "text": elements})
-                else:
-                    blocks.append(_rich_list_block([str(el) for el in pending_plain]))
-                pending_plain.clear()
-
-            for d in filtered:
-                if isinstance(d, dict):
-                    raw_name = str(d.get("name") or "").strip()
-                    d_name = raw_name.capitalize()
-                    if is_all:
-                        avail = d.get("available_at", [])
-                        if avail and set(avail) != active_canteens and len(active_canteens) > 1:
-                            short = ", ".join(c.replace("Mensa ", "") for c in avail)
-                            d_name += f" ({t('common.only_in', lang_norm, canteens=short)})"
-                    d_link = d.get("link")
-                    ings = get_local_dish_ingredients(
-                        recipe_code=d.get("recipe_code"),
-                        dish_name=raw_name,
-                        dish_id=d.get("dsu_piatto_id"),
-                        lang=lang_norm,
-                    )
-                    if ings:
-                        _flush_pending_plain()
-                        has_any_ingredients = True
-                        ing_table_block, _ = _build_ingredients_table_block(ings, lang_norm)
-                        detail_blocks: List[Dict[str, Any]] = [ing_table_block]
+            has_links = any(isinstance(d, dict) and d.get("link") for d in filtered)
+            if has_links:
+                dish_elements: List[Any] = []
+                for idx, d in enumerate(filtered):
+                    if idx > 0:
+                        dish_elements.append("\n")
+                    dish_elements.append("• ")
+                    if isinstance(d, dict):
+                        d_name = str(d.get("name") or "").strip().capitalize()
+                        if is_all:
+                            avail = d.get("available_at", [])
+                            if avail and set(avail) != active_canteens and len(active_canteens) > 1:
+                                short = ", ".join(c.replace("Mensa ", "") for c in avail)
+                                d_name += f" ({t('common.only_in', lang_norm, canteens=short)})"
+                        d_link = d.get("link")
                         if d_link:
-                            detail_blocks.append({
-                                "type": "paragraph",
-                                "text": [{"type": "url", "text": t("btn.website", lang_norm), "url": d_link}],
-                            })
-                        blocks.append({
-                            "type": "details",
-                            "summary": d_name,
-                            "blocks": detail_blocks,
-                        })
-                    elif d_link:
-                        pending_plain.append({"type": "url", "text": d_name, "url": d_link})
+                            dish_elements.append({"type": "url", "text": d_name, "url": d_link})
+                        else:
+                            dish_elements.append(d_name)
                     else:
-                        pending_plain.append(d_name)
-                else:
-                    pending_plain.append(str(d).strip().capitalize())
-
-            _flush_pending_plain()
-
-        if has_any_ingredients:
-            blocks.append({"type": "divider"})
-            blocks.append({"type": "paragraph", "text": t("dish.disclaimer_short", lang_norm)})
+                        dish_elements.append(str(d).strip().capitalize())
+                blocks.append({"type": "paragraph", "text": dish_elements})
+            else:
+                list_items: List[str] = []
+                for d in filtered:
+                    if isinstance(d, dict):
+                        d_name = str(d.get("name") or "").strip().capitalize()
+                        if is_all:
+                            avail = d.get("available_at", [])
+                            if avail and set(avail) != active_canteens and len(active_canteens) > 1:
+                                short = ", ".join(c.replace("Mensa ", "") for c in avail)
+                                d_name += f" ({t('common.only_in', lang_norm, canteens=short)})"
+                        list_items.append(d_name)
+                    else:
+                        list_items.append(str(d).strip().capitalize())
+                blocks.append(_rich_list_block(list_items))
 
         if not has_any_dish:
             key = "menu.no_dishes_date" if is_all else "menu.no_dishes_canteen"
@@ -1905,10 +1784,9 @@ def build_dish_rich_message(
     dish_name: str,
     lang: str = DEFAULT_LANG,
     today_date=None,
-    dish_details: Optional[Dict[str, Any]] = None,
     dish_id: Optional[Any] = None,
 ) -> Tuple[list, str, InlineKeyboardMarkup]:
-    """Costruisce il Rich Message con tabella programmazione e sezione espandibile ingredienti."""
+    """Costruisce il Rich Message con la tabella di programmazione del piatto."""
     lang_norm = resolve_lang(lang)
     target_clean = dish_name.strip().upper()
     occurrences = collect_dish_occurrences(target_clean, today_date=today_date)
@@ -1973,27 +1851,7 @@ def build_dish_rich_message(
         fb_lines.extend(fb_table)
         fb_lines.append("```")
 
-    ingredients = (dish_details or {}).get("ingredients") or []
-    if ingredients:
-        ing_table_block, fb_ing_lines = _build_ingredients_table_block(ingredients, lang_norm)
-        blocks.append({
-            "type": "details",
-            "summary": t("dish.ingredients_summary", lang_norm, count=len(ingredients)),
-            "blocks": [
-                ing_table_block,
-                {"type": "paragraph", "text": t("dish.disclaimer_short", lang_norm)},
-            ],
-        })
-        fb_lines.extend([
-            "",
-            f"*{t('dish.ingredients_summary', lang_norm, count=len(ingredients))}*",
-            "```",
-            *fb_ing_lines,
-            "```",
-            f"_{t('dish.disclaimer_short', lang_norm)}_",
-        ])
-
-    refresh_cb = _make_dish_refresh_callback(target_clean, dish_details=dish_details, dish_id=dish_id)
+    refresh_cb = _make_dish_refresh_callback(target_clean, dish_id=dish_id)
     btn_rows = [[{"text": t("btn.refresh", lang_norm), "callback_data": refresh_cb}]]
     blocks.extend(_make_rich_button_blocks(btn_rows))
     return blocks, "\n".join(fb_lines), _rich_rows_to_inline_markup(btn_rows)
@@ -2609,16 +2467,11 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             dish_name = _DISH_ID_TO_NAME.get(dish_id, "")
         elif action == "upd_t":
             dish_name = _DISH_TOKEN_MAP.get(raw_arg.strip(), "")
-        lookup_key = dish_id or dish_name
-        dish_details = await fetch_dish_details_from_worker(lookup_key, lang=lang) if lookup_key else None
-        if not dish_name and isinstance(dish_details, dict):
-            dish_name = str(dish_details.get("name_it") or dish_details.get("name") or "").strip().upper()
         if not dish_name:
             return
         blocks, fb_text, fb_markup = build_dish_rich_message(
             dish_name,
             lang=lang,
-            dish_details=dish_details,
             dish_id=dish_id,
         )
         await safe_edit_message(context.bot, query, text=fb_text, rich_blocks=blocks, reply_markup=fb_markup)
@@ -2936,33 +2789,11 @@ async def inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                     dsu_id = dish.get("dsu_piatto_id") if isinstance(dish, dict) else None
                     matched_entries.append((clean_dish_name, desc, days_diff, dsu_id))
 
-    # Fetch parallelo degli ingredienti (solo sui primi 12 risultati per restare sotto il timeout inline)
-    details_list: List[Optional[Dict[str, Any]]] = [None] * len(matched_entries)
-    if ENABLE_WORKER_API and matched_entries:
-        fetch_limit = min(len(matched_entries), 12)
-        sem = asyncio.Semaphore(6)
-
-        async def _bounded_fetch(lookup_key: str) -> Optional[Dict[str, Any]]:
-            async with sem:
-                return await fetch_dish_details_from_worker(lookup_key, lang=lang, timeout=1.5)
-
-        fetched = await asyncio.gather(
-            *[
-                _bounded_fetch(str(dsu_id) if dsu_id else name)
-                for name, _, _, dsu_id in matched_entries[:fetch_limit]
-            ],
-            return_exceptions=True,
-        )
-        for idx, res in enumerate(fetched):
-            if isinstance(res, dict):
-                details_list[idx] = res
-
-    for (clean_dish_name, desc, days_diff, dsu_id), dish_details in zip(matched_entries, details_list):
+    for clean_dish_name, desc, days_diff, dsu_id in matched_entries:
         dish_blocks, _, _ = build_dish_rich_message(
             clean_dish_name,
             lang=lang,
             today_date=today_date,
-            dish_details=dish_details,
             dish_id=dsu_id,
         )
         results.append(InlineQueryResultArticle(

@@ -772,7 +772,7 @@ async function loadCanteensPayload(db, siteId) {
 async function loadFestePayload(db, siteId) {
   const { results } = await db
     .prepare(
-      "SELECT cl.canteen_id, cl.start_date, cl.end_date, cl.status " +
+      "SELECT cl.canteen_id, cl.start_date, cl.end_date, cl.status, cl.note_it, cl.note_en " +
         "FROM closures cl JOIN canteens c ON c.canteen_id = cl.canteen_id " +
         "WHERE c.site_id = ? ORDER BY cl.canteen_id, cl.start_date"
     )
@@ -781,7 +781,13 @@ async function loadFestePayload(db, siteId) {
   const out = {};
   for (const r of results || []) {
     if (!out[r.canteen_id]) out[r.canteen_id] = [];
-    out[r.canteen_id].push({ start_date: r.start_date, end_date: r.end_date, status: r.status });
+    out[r.canteen_id].push({
+      start_date: r.start_date,
+      end_date: r.end_date,
+      status: r.status,
+      note_it: r.note_it || "",
+      note_en: r.note_en || "",
+    });
   }
   return out;
 }
@@ -1271,13 +1277,8 @@ export default {
 
       if (path === "/api/bootstrap" && request.method === "GET") {
         const site = url.searchParams.get("site") || "unipi";
-        const { results: verRows } = await db
-          .prepare("SELECT key, value FROM dataset_meta WHERE key IN ('bootstrap_version', 'recipe_book_version')")
-          .all();
-        const verMap = Object.fromEntries((verRows || []).map((r) => [r.key, r.value]));
-        const bootstrapVer = verMap.bootstrap_version || "0";
-        const recipeVer = verMap.recipe_book_version || "0";
-        const version = `${bootstrapVer}-${recipeVer}`;
+        const verRow = await db.prepare("SELECT value FROM dataset_meta WHERE key = 'bootstrap_version'").first();
+        const version = verRow ? verRow.value : "0";
         const etag = `"${site}-${version}"`;
         const ifNoneMatch = (request.headers.get("If-None-Match") || "").replace(/^W\//i, "").trim();
         if (ifNoneMatch === etag) {
@@ -1291,7 +1292,6 @@ export default {
           loadMenuPayload(db, site, todayIso, null, dsuBaseUrl),
           loadRatesPayload(db),
         ]);
-        const ingPayload = await loadIngredientsPayload(db, menu);
         return jsonResponse(
           {
             ok: true,
@@ -1302,8 +1302,6 @@ export default {
             feste,
             rates: ratesData.rates,
             combinations: ratesData.combinations,
-            ingredients_catalog: ingPayload.ingredients_catalog,
-            recipe_ingredients: ingPayload.recipe_ingredients,
           },
           200,
           { ETag: etag, "Cache-Control": "private, max-age=300" }
