@@ -460,11 +460,17 @@ CANTEENS_FULL: List[Dict[str, Any]] = []
 CANTEENS: Dict[str, str] = {}
 FESTE: Dict[str, Any] = {}
 RATES: List[Dict[str, Any]] = []
+INGREDIENTS_CATALOG: Dict[str, Dict[str, Any]] = {}
+RECIPE_INGREDIENTS: Dict[str, List[str]] = {}
+_DISH_NAME_TO_RECIPE: Dict[str, str] = {}
+_DISH_ID_TO_RECIPE: Dict[str, str] = {}
 
 
 def _index_menu_dish_ids(menu_data: Dict[str, Any]) -> None:
-    """Indicizza la mappa dsu_piatto_id -> nome piatto per callback compatti e affidabili."""
+    """Indicizza le mappe dsu_piatto_id/nome -> recipe_code per callback e lookup ingredienti in RAM."""
     _DISH_ID_TO_NAME.clear()
+    _DISH_NAME_TO_RECIPE.clear()
+    _DISH_ID_TO_RECIPE.clear()
     for day_menu in menu_data.values():
         if not isinstance(day_menu, dict):
             continue
@@ -480,8 +486,51 @@ def _index_menu_dish_ids(menu_data: Dict[str, Any]) -> None:
                         continue
                     d_name = str(d.get("name") or "").strip().upper()
                     dsu_id = d.get("dsu_piatto_id")
+                    recipe_code = str(d.get("recipe_code") or "").strip().upper()
                     if dsu_id is not None and d_name:
                         _DISH_ID_TO_NAME[str(dsu_id)] = d_name
+                    if recipe_code:
+                        if d_name:
+                            _DISH_NAME_TO_RECIPE[d_name] = recipe_code
+                        if dsu_id is not None:
+                            _DISH_ID_TO_RECIPE[str(dsu_id)] = recipe_code
+
+
+def get_local_dish_ingredients(
+    recipe_code: Optional[str] = None,
+    dish_name: Optional[str] = None,
+    dish_id: Optional[Any] = None,
+    lang: str = DEFAULT_LANG,
+) -> List[Dict[str, Any]]:
+    """Risolve istantaneamente gli ingredienti dalla cache RAM senza chiamare il Worker."""
+    if not INGREDIENTS_CATALOG or not RECIPE_INGREDIENTS:
+        return []
+    lang_norm = resolve_lang(lang)
+    code = str(recipe_code or "").strip().upper()
+    if not code and dish_id is not None:
+        code = _DISH_ID_TO_RECIPE.get(str(dish_id).strip(), "")
+    if not code and dish_name:
+        code = _DISH_NAME_TO_RECIPE.get(str(dish_name).strip().upper(), "")
+    if not code:
+        return []
+    ing_codes = RECIPE_INGREDIENTS.get(code)
+    if not ing_codes:
+        return []
+    out: List[Dict[str, Any]] = []
+    for ic in ing_codes:
+        meta = INGREDIENTS_CATALOG.get(ic)
+        if not isinstance(meta, dict):
+            continue
+        name = meta.get("en") if lang_norm == "en" else meta.get("it")
+        if not name:
+            name = meta.get("it") or meta.get("en") or ic
+        out.append({
+            "code": ic,
+            "name": str(name),
+            "has_allergen": bool(meta.get("a")),
+            "has_datasheet": bool(meta.get("d")),
+        })
+    return out
 
 
 def _make_dish_refresh_callback(
@@ -531,8 +580,8 @@ def seconds_until_next_refresh(
 
 
 async def refresh_data_from_worker(force: bool = False, bypass_ttl: bool = False) -> bool:
-    """Aggiorna menu/mense/feste/tariffe dal Cloudflare Worker (/api/bootstrap)."""
-    global MENU, CANTEENS_FULL, CANTEENS, FESTE, RATES
+    """Aggiorna menu/mense/feste/tariffe/ingredienti dal Cloudflare Worker (/api/bootstrap)."""
+    global MENU, CANTEENS_FULL, CANTEENS, FESTE, RATES, INGREDIENTS_CATALOG, RECIPE_INGREDIENTS
     global _LAST_DATA_REFRESH_TS, _LAST_DATA_REFRESH_DATE, _LAST_DATA_ATTEMPT_TS, _LAST_DATA_ETAG, _DATA_VERSION
 
     if not ENABLE_WORKER_API:
@@ -586,6 +635,10 @@ async def refresh_data_from_worker(force: bool = False, bypass_ttl: bool = False
             FESTE = payload["feste"]
         if isinstance(payload.get("rates"), list):
             RATES = payload["rates"]
+        if isinstance(payload.get("ingredients_catalog"), dict):
+            INGREDIENTS_CATALOG = payload["ingredients_catalog"]
+        if isinstance(payload.get("recipe_ingredients"), dict):
+            RECIPE_INGREDIENTS = payload["recipe_ingredients"]
         if etag:
             _LAST_DATA_ETAG = etag
         _LAST_DATA_REFRESH_TS = now_mono
@@ -662,12 +715,28 @@ async def fetch_dish_details_from_worker(
     timeout: float = 2.0,
 ) -> Optional[Dict[str, Any]]:
     """Recupera ingredienti e flag allergeni dal Worker (/api/dish/:id) con cache RAM limitata."""
-    if not ENABLE_WORKER_API:
-        return None
     key_raw = str(dish_name_or_id or "").strip()
     if not key_raw:
         return None
     lang_norm = resolve_lang(lang)
+    # Risolve prima dalla cache ingredienti scaricata col bootstrap (zero richieste HTTP extra)
+    local_code = key_raw.upper() if key_raw.upper() in RECIPE_INGREDIENTS else None
+    local_ings = get_local_dish_ingredients(
+        recipe_code=local_code,
+        dish_name=key_raw if not key_raw.isdigit() else None,
+        dish_id=key_raw if key_raw.isdigit() else None,
+        lang=lang_norm,
+    )
+    if local_ings:
+        resolved_name = _DISH_ID_TO_NAME.get(key_raw) if key_raw.isdigit() else None
+        return {
+            "dsu_piatto_id": int(key_raw) if key_raw.isdigit() else None,
+            "name_it": resolved_name or key_raw.upper(),
+            "ingredients": local_ings,
+        }
+
+    if not ENABLE_WORKER_API:
+        return None
     cache_key = (key_raw.upper(), lang_norm)
     now_mono = time.monotonic()
     cached = _DISH_DETAILS_CACHE.get(cache_key)
@@ -1499,7 +1568,7 @@ def _format_menu_fallback_text(
     header_name = (
         t("common.all_canteens_title", lang_norm)
         if is_all
-        else t("common.canteen_prefix", lang_norm, name=canteen_name.replace("Mensa ", "").upper())
+        else canteen_name.upper()
     )
     try:
         dt = datetime.strptime(date_str, "%Y-%m-%d")
@@ -1599,7 +1668,7 @@ def build_canteen_rich_message(
     header_title = (
         t("common.all_canteens_title", lang_norm)
         if is_all
-        else t("common.canteen_prefix", lang_norm, name=canteen_name.replace("Mensa ", "").upper())
+        else canteen_name.upper()
     )
 
     meal_label = localize_meal_type(meal_type_clean, lang_norm)
@@ -1639,6 +1708,7 @@ def build_canteen_rich_message(
         blocks.append({"type": "paragraph", "text": t("menu.no_data_date", lang_norm)})
     else:
         has_any_dish = False
+        has_any_ingredients = False
         active_canteens = _get_active_canteens(meal_menu) if is_all else set()
         cat_order = ["Salati", "Primi Piatti", "Secondi Piatti", "Contorni", "Insalatone"]
         all_cats = cat_order + [c for c in meal_menu.keys() if c not in cat_order]
@@ -1665,41 +1735,75 @@ def build_canteen_rich_message(
                 "text": localize_course_name(cat, lang_norm).upper(),
             })
 
-            has_links = any(isinstance(d, dict) and d.get("link") for d in filtered)
-            if has_links:
-                dish_elements: List[Any] = []
-                for idx, d in enumerate(filtered):
-                    if idx > 0:
-                        dish_elements.append("\n")
-                    if isinstance(d, dict):
-                        d_name = str(d.get("name") or "").strip().capitalize()
-                        if is_all:
-                            avail = d.get("available_at", [])
-                            if avail and set(avail) != active_canteens and len(active_canteens) > 1:
-                                short = ", ".join(c.replace("Mensa ", "") for c in avail)
-                                d_name += f" ({t('common.only_in', lang_norm, canteens=short)})"
-                        d_link = d.get("link")
+            pending_plain: List[Any] = []
+
+            def _flush_pending_plain() -> None:
+                if not pending_plain:
+                    return
+                if any(isinstance(el, dict) for el in pending_plain):
+                    elements: List[Any] = []
+                    for idx_p, el in enumerate(pending_plain):
+                        if idx_p > 0:
+                            elements.append("\n")
+                        elements.append(el)
+                    blocks.append({"type": "paragraph", "text": elements})
+                else:
+                    blocks.append(_rich_list_block([str(el) for el in pending_plain]))
+                pending_plain.clear()
+
+            for d in filtered:
+                if isinstance(d, dict):
+                    raw_name = str(d.get("name") or "").strip()
+                    d_name = raw_name.capitalize()
+                    if is_all:
+                        avail = d.get("available_at", [])
+                        if avail and set(avail) != active_canteens and len(active_canteens) > 1:
+                            short = ", ".join(c.replace("Mensa ", "") for c in avail)
+                            d_name += f" ({t('common.only_in', lang_norm, canteens=short)})"
+                    d_link = d.get("link")
+                    ings = get_local_dish_ingredients(
+                        recipe_code=d.get("recipe_code"),
+                        dish_name=raw_name,
+                        dish_id=d.get("dsu_piatto_id"),
+                        lang=lang_norm,
+                    )
+                    if ings:
+                        _flush_pending_plain()
+                        has_any_ingredients = True
+                        ing_parts: List[str] = []
+                        for ing in ings:
+                            label = ing["name"]
+                            if ing.get("has_allergen"):
+                                label = f"{label} ({t('dish.flag_allergen', lang_norm)})"
+                            ing_parts.append(label)
+                        detail_blocks: List[Dict[str, Any]] = [
+                            {
+                                "type": "paragraph",
+                                "text": f"{t('dish.ingredients_summary', lang_norm, count=len(ings))}: {', '.join(ing_parts)}",
+                            }
+                        ]
                         if d_link:
-                            dish_elements.append({"type": "url", "text": d_name, "url": d_link})
-                        else:
-                            dish_elements.append(d_name)
+                            detail_blocks.append({
+                                "type": "paragraph",
+                                "text": [{"type": "url", "text": t("btn.website", lang_norm), "url": d_link}],
+                            })
+                        blocks.append({
+                            "type": "details",
+                            "summary": d_name,
+                            "blocks": detail_blocks,
+                        })
+                    elif d_link:
+                        pending_plain.append({"type": "url", "text": d_name, "url": d_link})
                     else:
-                        dish_elements.append(str(d).strip().capitalize())
-                blocks.append({"type": "paragraph", "text": dish_elements})
-            else:
-                list_items: List[str] = []
-                for d in filtered:
-                    if isinstance(d, dict):
-                        d_name = str(d.get("name") or "").strip().capitalize()
-                        if is_all:
-                            avail = d.get("available_at", [])
-                            if avail and set(avail) != active_canteens and len(active_canteens) > 1:
-                                short = ", ".join(c.replace("Mensa ", "") for c in avail)
-                                d_name += f" ({t('common.only_in', lang_norm, canteens=short)})"
-                        list_items.append(d_name)
-                    else:
-                        list_items.append(str(d).strip().capitalize())
-                blocks.append(_rich_list_block(list_items))
+                        pending_plain.append(d_name)
+                else:
+                    pending_plain.append(str(d).strip().capitalize())
+
+            _flush_pending_plain()
+
+        if has_any_ingredients:
+            blocks.append({"type": "divider"})
+            blocks.append({"type": "paragraph", "text": t("dish.disclaimer_short", lang_norm)})
 
         if not has_any_dish:
             key = "menu.no_dishes_date" if is_all else "menu.no_dishes_canteen"

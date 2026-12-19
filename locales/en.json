@@ -34,7 +34,7 @@
   "common.meal_short_lunch": "L",
   "common.meal_short_dinner": "D",
   "common.only_in": "Only {canteens}",
-  "common.canteen_prefix": "{name} CANTEEN",
+  "common.canteen_prefix": "MENSA {name}",
   "common.canteen_info_title": "{name} | Info",
   "common.seats_label": "{count} seats",
   "common.services_line": "Services: {services}",

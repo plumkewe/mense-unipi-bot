@@ -648,6 +648,103 @@ async function loadRatesPayload(db) {
   return { rates, combinations };
 }
 
+async function loadIngredientsPayload(db, menu) {
+  const neededRecipes = new Set();
+  for (const dayMenu of Object.values(menu || {})) {
+    if (!dayMenu || typeof dayMenu !== "object") continue;
+    for (const meal of ["Pranzo", "Cena"]) {
+      const mealObj = dayMenu[meal];
+      if (!mealObj || typeof mealObj !== "object") continue;
+      for (const dishes of Object.values(mealObj)) {
+        if (!Array.isArray(dishes)) continue;
+        for (const d of dishes) {
+          if (d && typeof d === "object" && d.recipe_code) {
+            neededRecipes.add(String(d.recipe_code).toUpperCase());
+          }
+        }
+      }
+    }
+  }
+  if (neededRecipes.size === 0) {
+    return { ingredients_catalog: {}, recipe_ingredients: {} };
+  }
+
+  const [{ results: compRows }, { results: ingRows }, { results: i18nRows }] = await Promise.all([
+    db.prepare("SELECT recipe_code, component_type, sub_recipe_code, ingredient_code FROM recipe_components").all(),
+    db.prepare("SELECT ingredient_code, display_name_it, has_allergen, has_datasheet FROM ingredients").all(),
+    db.prepare("SELECT ingredient_code, display_name FROM ingredient_i18n WHERE lang = 'en'").all(),
+  ]);
+
+  const byRecipe = new Map();
+  for (const rc of compRows || []) {
+    const code = String(rc.recipe_code || "").toUpperCase();
+    if (!code) continue;
+    if (!byRecipe.has(code)) byRecipe.set(code, []);
+    byRecipe.get(code).push(rc);
+  }
+
+  const enByCode = new Map();
+  for (const row of i18nRows || []) {
+    if (row.ingredient_code && row.display_name) {
+      enByCode.set(String(row.ingredient_code), String(row.display_name));
+    }
+  }
+
+  const ingByCode = new Map();
+  for (const ing of ingRows || []) {
+    if (!ing.ingredient_code) continue;
+    const code = String(ing.ingredient_code);
+    ingByCode.set(code, {
+      it: String(ing.display_name_it || code),
+      en: enByCode.get(code) || String(ing.display_name_it || code),
+      a: ing.has_allergen ? 1 : 0,
+      d: ing.has_datasheet ? 1 : 0,
+    });
+  }
+
+  const explode = (rootCode) => {
+    const found = new Set();
+    const visited = new Set([rootCode]);
+    const stack = [{ code: rootCode, depth: 0 }];
+    while (stack.length > 0) {
+      const { code, depth } = stack.pop();
+      const children = byRecipe.get(code) || [];
+      for (const ch of children) {
+        if (ch.component_type === "ingredient" && ch.ingredient_code) {
+          const ic = String(ch.ingredient_code);
+          if (ingByCode.has(ic)) found.add(ic);
+        } else if (ch.component_type === "sub_recipe" && ch.sub_recipe_code && depth < 4) {
+          const sub = String(ch.sub_recipe_code).toUpperCase();
+          if (!visited.has(sub)) {
+            visited.add(sub);
+            stack.push({ code: sub, depth: depth + 1 });
+          }
+        }
+      }
+    }
+    return Array.from(found).sort((a, b) => {
+      const na = ingByCode.get(a).it;
+      const nb = ingByCode.get(b).it;
+      return na.localeCompare(nb, "it");
+    });
+  };
+
+  const recipe_ingredients = {};
+  const ingredients_catalog = {};
+  for (const rCode of neededRecipes) {
+    const list = explode(rCode);
+    if (list.length > 0) {
+      recipe_ingredients[rCode] = list;
+      for (const ic of list) {
+        if (!(ic in ingredients_catalog)) {
+          ingredients_catalog[ic] = ingByCode.get(ic);
+        }
+      }
+    }
+  }
+  return { ingredients_catalog, recipe_ingredients };
+}
+
 async function handleDishLookup(db, identifier, lang) {
   const raw = decodeURIComponent(identifier).trim();
   const isRecipeCode = /^(PTO|STO)\d{5}$/i.test(raw);
@@ -975,8 +1072,13 @@ export default {
 
       if (path === "/api/bootstrap" && request.method === "GET") {
         const site = url.searchParams.get("site") || "unipi";
-        const verRow = await db.prepare("SELECT value FROM dataset_meta WHERE key = 'bootstrap_version'").first();
-        const version = verRow ? verRow.value : "0";
+        const { results: verRows } = await db
+          .prepare("SELECT key, value FROM dataset_meta WHERE key IN ('bootstrap_version', 'recipe_book_version')")
+          .all();
+        const verMap = Object.fromEntries((verRows || []).map((r) => [r.key, r.value]));
+        const bootstrapVer = verMap.bootstrap_version || "0";
+        const recipeVer = verMap.recipe_book_version || "0";
+        const version = `${bootstrapVer}-${recipeVer}`;
         const etag = `"${site}-${version}"`;
         const ifNoneMatch = (request.headers.get("If-None-Match") || "").replace(/^W\//i, "").trim();
         if (ifNoneMatch === etag) {
@@ -990,6 +1092,7 @@ export default {
           loadMenuPayload(db, site, todayIso, null, dsuBaseUrl),
           loadRatesPayload(db),
         ]);
+        const ingPayload = await loadIngredientsPayload(db, menu);
         return jsonResponse(
           {
             ok: true,
@@ -1000,6 +1103,8 @@ export default {
             feste,
             rates: ratesData.rates,
             combinations: ratesData.combinations,
+            ingredients_catalog: ingPayload.ingredients_catalog,
+            recipe_ingredients: ingPayload.recipe_ingredients,
           },
           200,
           { ETag: etag, "Cache-Control": "private, max-age=300" }
