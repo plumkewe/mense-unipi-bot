@@ -35,6 +35,7 @@ from telegram.ext import (
     ContextTypes,
     InlineQueryHandler,
     MessageHandler,
+    TypeHandler,
     filters,
 )
 
@@ -421,6 +422,10 @@ def _parse_slot_hour(slot: Any) -> Optional[int]:
 _USER_LANG: Dict[int, str] = {}
 _USER_LANG_MISS_TS: Dict[int, float] = {}
 _USER_LANG_MISS_TTL_SECONDS = int(os.environ.get("USER_LANG_MISS_TTL_SECONDS", "300"))
+_SYNCED_USERS_TS: Dict[int, float] = {}
+_USER_SYNC_TTL_SECONDS = int(os.environ.get("USER_SYNC_TTL_SECONDS", "86400"))
+_USER_SYNC_RETRY_SECONDS = 300
+_BG_TASKS: set = set()
 _DISH_DETAILS_CACHE: Dict[Tuple[str, str], Tuple[float, Optional[Dict[str, Any]]]] = {}
 _DISH_TOKEN_MAP: Dict[str, str] = {}
 _DISH_ID_TO_NAME: Dict[str, str] = {}
@@ -854,10 +859,59 @@ async def sync_user_profile_to_worker(
                 _prune_cache(_USER_LANG, USER_CACHE_MAX_SIZE)
                 _USER_LANG[telegram_id] = resolved
                 _USER_LANG_MISS_TS.pop(telegram_id, None)
+                _prune_cache(_SYNCED_USERS_TS, USER_CACHE_MAX_SIZE)
+                _SYNCED_USERS_TS[telegram_id] = time.monotonic()
                 return True, resolved
     except Exception as e:
         logger.warning(f"Sync profilo su Cloudflare D1 fallito ({telegram_id}): {e}")
     return False, _USER_LANG.get(telegram_id, fallback_lang)
+
+
+def schedule_user_sync(user: Any) -> bool:
+    """Registra/aggiorna in background qualsiasi utente che interagisce col bot (max 1 sync ogni 24h)."""
+    if not ENABLE_WORKER_API or user is None:
+        return False
+    if getattr(user, "is_bot", False):
+        return False
+    user_id = getattr(user, "id", None)
+    if not isinstance(user_id, int) or user_id <= 0:
+        return False
+
+    now_mono = time.monotonic()
+    last_ts = _SYNCED_USERS_TS.get(user_id)
+    if last_ts is not None and (now_mono - last_ts) < _USER_SYNC_TTL_SECONDS:
+        return False
+
+    # Prenota lo slot per evitare richieste duplicate su click ravvicinati
+    _prune_cache(_SYNCED_USERS_TS, USER_CACHE_MAX_SIZE)
+    _SYNCED_USERS_TS[user_id] = now_mono
+
+    detected = resolve_lang(None, getattr(user, "language_code", None))
+    username = getattr(user, "username", None)
+    first_name = getattr(user, "first_name", None)
+
+    async def _run_sync() -> None:
+        ok, _ = await sync_user_profile_to_worker(
+            telegram_id=user_id,
+            username=username,
+            first_name=first_name,
+            detected_lang=detected,
+        )
+        if not ok:
+            # In caso di errore, riprova dopo _USER_SYNC_RETRY_SECONDS invece di 24h
+            _SYNCED_USERS_TS[user_id] = time.monotonic() - _USER_SYNC_TTL_SECONDS + _USER_SYNC_RETRY_SECONDS
+
+    task = asyncio.create_task(_run_sync(), name=f"sync-user-{user_id}")
+    _BG_TASKS.add(task)
+    task.add_done_callback(_BG_TASKS.discard)
+    return True
+
+
+async def track_any_user_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Intercetta ogni update (comandi, bottoni, tastiera, inline, menzioni) per registrare anche i vecchi utenti."""
+    user = update.effective_user
+    if user:
+        schedule_user_sync(user)
 
 
 def now_rome() -> datetime:
@@ -3068,6 +3122,8 @@ def main() -> None:
     )
     application.add_handler(CallbackQueryHandler(button_handler))
     application.add_handler(InlineQueryHandler(inline_query))
+    # group=1: gira dopo gli handler principali, così /start e /settings non duplicano la sync
+    application.add_handler(TypeHandler(Update, track_any_user_handler), group=1)
 
     if USE_WEBHOOK and resolve_keepalive_url():
         port = int(os.environ.get("PORT", "8443"))
