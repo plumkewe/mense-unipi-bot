@@ -24,6 +24,10 @@ DATA_DIR = REPO_ROOT / "data"
 MENU_PATH = DATA_DIR / "menu.json"
 CANTEENS_PATH = DATA_DIR / "canteens.json"
 DEFAULT_OUTPUT_DIR = REPO_ROOT / "assets" / "posts"
+DEFAULT_WORKER_BOOTSTRAP_URL = os.environ.get(
+    "WORKER_BOOTSTRAP_URL",
+    "https://mense-unipi-worker.unipi-lamappa.workers.dev/api/bootstrap?site=unipi",
+).strip()
 
 MEAL_ORDER = ["Pranzo", "Cena"]
 COURSE_ORDER = [
@@ -47,6 +51,27 @@ def load_json(path: Path):
         raise FileNotFoundError(f"File non trovato: {path}")
     with path.open("r", encoding="utf-8") as file:
         return json.load(file)
+
+
+def fetch_bootstrap_from_worker(api_url: str, bot_secret: str) -> tuple[dict, list]:
+    """Scarica menu e mense direttamente dall'API del Cloudflare Worker (nessun file JSON intermedio)."""
+    req = urllib.request.Request(
+        api_url,
+        headers={
+            "X-Bot-Secret": bot_secret,
+            "Authorization": f"Bearer {bot_secret}",
+            "User-Agent": "mense-unipi-image-generator/1.0",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    if not data.get("ok"):
+        raise RuntimeError(f"Risposta Worker non valida: {data}")
+    menu_data = data.get("menu") or {}
+    canteens = data.get("canteens") or []
+    if not isinstance(menu_data, dict) or not isinstance(canteens, list):
+        raise RuntimeError("Formato payload /api/bootstrap inatteso.")
+    return menu_data, canteens
 
 
 def pick_target_date(menu_data: dict, requested_date: str | None, use_latest: bool) -> str:
@@ -1045,6 +1070,10 @@ def parse_args():
                         help="Se il menu di oggi non esiste, usa la data più recente disponibile.")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR,
                         help="Directory di output (default: assets/posts).")
+    parser.add_argument("--api-url", type=str, default=DEFAULT_WORKER_BOOTSTRAP_URL,
+                        help="URL /api/bootstrap del Cloudflare Worker (usato se --data-dir non è specificato).")
+    parser.add_argument("--data-dir", type=Path, default=None,
+                        help="Opzionale: directory locale contenente menu.json e canteens.json.")
     parser.add_argument("--canteen", type=str, default=None,
                         help="ID o nome di una mensa specifica da generare (es. martiri). Se non fornito, genera per tutte.")
     return parser.parse_args()
@@ -1052,8 +1081,14 @@ def parse_args():
 
 def main():
     args = parse_args()
-    menu_data = load_json(MENU_PATH)
-    canteens  = load_json(CANTEENS_PATH)
+    if args.data_dir is not None:
+        menu_data = load_json(args.data_dir / "menu.json")
+        canteens = load_json(args.data_dir / "canteens.json")
+    else:
+        bot_secret = (os.environ.get("BOT_SECRET") or "").strip()
+        if not bot_secret:
+            raise RuntimeError("BOT_SECRET non impostato nell'ambiente per chiamare l'API del Worker.")
+        menu_data, canteens = fetch_bootstrap_from_worker(args.api_url, bot_secret)
 
     if args.canteen:
         filtered = [c for c in canteens if slugify(c.get("name", "")) == slugify(args.canteen) or c.get("id") == args.canteen]
