@@ -175,8 +175,12 @@
   "inline.dish_desc": "{date} | {meal}",
 
   "closures_notice.title": "SCHEDULED CLOSURES AND CHANGES",
-  "closures_notice.intro": "Currently scheduled canteen closures and opening hour changes:",
-  "closures_notice.col_status": "STATUS / HOURS",
+  "closures_notice.intro": "Currently scheduled closures and opening hour changes:",
+  "closures_notice.col_period": "PERIOD",
+  "closures_notice.col_status": "STATUS",
+  "closures_notice.status_closed": "Closed",
+  "closures_notice.status_lunch_only": "Lunch only",
+  "closures_notice.status_dinner_only": "Dinner only",
   "closures_notice.footer": "Always check hours and updates inside the bot with /menu or on DSU Toscana channels.",
 
   "errors.generic": "A temporary error occurred. Please try again shortly."

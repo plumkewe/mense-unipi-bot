@@ -175,8 +175,12 @@
   "inline.dish_desc": "{date} | {meal}",
 
   "closures_notice.title": "CHIUSURE E VARIAZIONI PROGRAMMATE",
-  "closures_notice.intro": "Chiusure e variazioni di orario attualmente previste per le mense:",
-  "closures_notice.col_status": "STATO / ORARIO",
+  "closures_notice.intro": "Chiusure e variazioni di orario attualmente previste:",
+  "closures_notice.col_period": "PERIODO",
+  "closures_notice.col_status": "STATO",
+  "closures_notice.status_closed": "Chiusa",
+  "closures_notice.status_lunch_only": "Solo pranzo",
+  "closures_notice.status_dinner_only": "Solo cena",
   "closures_notice.footer": "Controlla sempre orari e aggiornamenti direttamente nel bot con /menu o sui canali DSU Toscana.",
 
   "errors.generic": "Si è verificato un errore temporaneo. Riprova tra poco."

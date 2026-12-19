@@ -1778,6 +1778,22 @@ def build_canteen_rich_message(
             key = "menu.no_dishes_date" if is_all else "menu.no_dishes_canteen"
             blocks.append({"type": "paragraph", "text": t(key, lang_norm)})
 
+    notice_canteen_id = None if is_all else canteen_id
+    notice_table, notice_fb = _build_closures_notice_table(
+        lang_norm,
+        ref_today,
+        canteen_id=notice_canteen_id,
+    )
+    if notice_table is not None:
+        blocks.append({
+            "type": "details",
+            "summary": t("closures_notice.title", lang_norm),
+            "blocks": [
+                {"type": "paragraph", "text": t("closures_notice.intro", lang_norm)},
+                notice_table,
+            ],
+        })
+
     try:
         current_date = datetime.strptime(date_str, "%Y-%m-%d").date()
     except Exception:
@@ -1797,6 +1813,8 @@ def build_canteen_rich_message(
     blocks.extend(_make_rich_button_blocks(btn_rows))
 
     fallback_text = _format_menu_fallback_text(date_str, meal_type_clean, canteen_id, lang_norm)
+    if notice_fb:
+        fallback_text = f"{fallback_text}\n\n*{_escape_md(t('closures_notice.title', lang_norm))}*\n" + "\n".join(notice_fb)
     return _ui_cache_set(cache_key, (blocks, fallback_text, _rich_rows_to_inline_markup(btn_rows)))  # type: ignore[return-value]
 
 
@@ -2322,23 +2340,80 @@ def _build_closures_notice_table(
     lang_norm: str,
     ref_date=None,
     max_days_ahead: Optional[int] = HOLIDAY_NOTICE_DAYS_AHEAD,
+    canteen_id: Optional[str] = None,
 ) -> Tuple[Optional[Dict[str, Any]], List[str]]:
-    """Costruisce dinamicamente da D1 (FESTE) la tabella Rich delle chiusure attive o imminenti."""
+    """Costruisce dinamicamente da D1 (FESTE) una tabella Rich strutturata (MENSA | PERIODO | STATO)."""
     today = ref_date or now_rome().date()
-    table_rows: List[List[Dict[str, Any]]] = [[
-        {"text": t("common.col_canteen", lang_norm), "is_header": True, "align": "left"},
-        {"text": t("closures_notice.col_status", lang_norm), "is_header": True, "align": "left"},
-    ]]
+    horizon = today + timedelta(days=max_days_ahead) if max_days_ahead is not None else None
+    show_canteen_col = canteen_id is None
+
+    if show_canteen_col:
+        target_canteens = sorted(CANTEENS.items(), key=lambda x: x[1])
+        header = [
+            {"text": t("common.col_canteen", lang_norm), "is_header": True, "align": "left"},
+            {"text": t("closures_notice.col_period", lang_norm), "is_header": True, "align": "center"},
+            {"text": t("closures_notice.col_status", lang_norm), "is_header": True, "align": "left"},
+        ]
+    else:
+        c_name = CANTEENS.get(canteen_id, smart_title(canteen_id))
+        target_canteens = [(canteen_id, c_name)]
+        header = [
+            {"text": t("closures_notice.col_period", lang_norm), "is_header": True, "align": "center"},
+            {"text": t("closures_notice.col_status", lang_norm), "is_header": True, "align": "left"},
+        ]
+
+    table_rows: List[List[Dict[str, Any]]] = [header]
     fb_rows: List[str] = []
-    for c_id, c_name in sorted(CANTEENS.items(), key=lambda x: x[1]):
-        desc = get_future_closures_text(c_id, today, lang_norm, max_days_ahead=max_days_ahead)
-        if not desc:
-            continue
-        table_rows.append([
-            {"text": c_name, "align": "left"},
-            {"text": desc, "align": "left"},
-        ])
-        fb_rows.append(f"• *{_escape_md(c_name)}*: {_escape_md(desc.replace(chr(10), ' | '))}")
+
+    for cid, cname in target_canteens:
+        short_name = cname.replace("Mensa ", "")
+        periods = []
+        for f_period in FESTE.get(cid, []):
+            try:
+                s_dt = datetime.strptime(f_period["start_date"], "%Y-%m-%d").date()
+                e_dt = datetime.strptime(f_period["end_date"], "%Y-%m-%d").date()
+            except Exception:
+                continue
+            if e_dt < today:
+                continue
+            if horizon is not None and s_dt > horizon:
+                continue
+            periods.append((s_dt, e_dt, f_period))
+        periods.sort(key=lambda item: (item[0], item[1]))
+
+        for s_dt, e_dt, f_period in periods:
+            period_label = s_dt.strftime("%d/%m") if s_dt == e_dt else f"{s_dt.strftime('%d/%m')} – {e_dt.strftime('%d/%m')}"
+            status = f_period.get("status", "normal")
+            note = str(
+                (f_period.get("note_en") if lang_norm == "en" else f_period.get("note_it"))
+                or f_period.get("note_it")
+                or f_period.get("note_en")
+                or ""
+            ).strip()
+            if not note:
+                if status == "closed":
+                    note = t("closures_notice.status_closed", lang_norm)
+                elif status == "lunch_only":
+                    note = t("closures_notice.status_lunch_only", lang_norm)
+                elif status == "dinner_only":
+                    note = t("closures_notice.status_dinner_only", lang_norm)
+                else:
+                    continue
+
+            if show_canteen_col:
+                table_rows.append([
+                    {"text": short_name, "align": "left"},
+                    {"text": period_label, "align": "center"},
+                    {"text": note, "align": "left"},
+                ])
+                fb_rows.append(f"• *{_escape_md(short_name)}* ({period_label}): {_escape_md(note)}")
+            else:
+                table_rows.append([
+                    {"text": period_label, "align": "center"},
+                    {"text": note, "align": "left"},
+                ])
+                fb_rows.append(f"• *{period_label}*: {_escape_md(note)}")
+
     if len(table_rows) <= 1:
         return None, []
     return {"type": "table", "cells": table_rows}, fb_rows
