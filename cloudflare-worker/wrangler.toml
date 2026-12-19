@@ -1,21 +1,30 @@
-name            = "mense-unipi-bot-scheduler"
-main            = "src/index.js"
+name = "mense-unipi-worker"
+main = "src/index.js"
 compatibility_date = "2025-01-01"
 
-# Cron triggers in UTC.
-# Ogni orario italiano ha due entry (CET = UTC+1, CEST = UTC+2)
-# Il Worker controlla l'ora italiana reale prima di triggerare.
-#
-#   update_menu.yml     → 00:00 IT  →  23:00 CET / 22:00 CEST
-#   generate_images.yml → 01:21 IT  →  00:21 CET / 23:21 CEST (giorno prec.)
-#   publish_instagram   → 09:20 IT  →  08:20 CET / 07:20 CEST
+[observability]
+enabled = true
 
-# I cron vengono aggiornati automaticamente dalla GitHub Action dst_update.yml
-# ogni volta che cambia l'ora (ultima domenica di marzo/ottobre).
-# CET (inverno, UTC+1): 3 trigger | CEST (estate, UTC+2): 3 trigger diversi
+# Unico cron trigger UTC: il Worker controlla l'ora reale Europe/Rome (addio dst_update.yml!)
+# - 00:xx IT: scraping server-side menu da canteen.dsutoscana.cloud (con diff content_hash)
+# - 01:xx IT: workflow_dispatch di generate_images.yml (GitHub Actions -> branch orfano 'posts')
+# - 09:xx IT: pubblicazione Instagram via Meta Graph API (URL raw branch 'posts', lock su D1)
 [triggers]
 crons = [
-  "0 22 * * *",    # update_menu       — CEST (estate, 00:00 IT)
-  "21 23 * * *",   # generate_images   — CEST (estate, 01:21 IT)
-  "17 7 * * *",    # publish_instagram — CEST (estate, 09:17 IT)
+  "0 * * * *"
 ]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "mense-unipi-db"
+database_id = "a939d4fa-8bc0-4fdd-b7a2-22e728662f5c"
+
+[vars]
+GITHUB_OWNER = "plumkewe"
+GITHUB_REPO = "mense-unipi-bot"
+GITHUB_CODE_BRANCH = "main"
+GITHUB_POSTS_BRANCH = "posts"
+DSU_BASE_URL = "https://canteen.dsutoscana.cloud"
+IG_CANTEEN_ID = "martiri"
+MAX_EMPTY_WEEKS = "4"
+ALLOWED_WEB_ORIGIN = "https://unipi.lamappa.org"

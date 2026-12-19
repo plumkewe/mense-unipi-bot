@@ -32,6 +32,11 @@ venv/
 ENV/
 env/
 
+# Env / segreti locali
+.env
+.env.*
+!.env.example
+
 # macOS system files
 .DS_Store
 .AppleDouble
@@ -48,5 +53,18 @@ env/
 cloudflare-worker/.wrangler/
 cloudflare-worker/node_modules/
 
-# Files spostati / archiviati non operativi
+# File locali / documentazione interna / test e script non operativi in repo
+docs/
+db/
+data/ricettario.json
+locales/README.md
+tests/
+scripts/deploy_cloudflare.sh
+scripts/export_d1_seed.py
+scripts/import_ricettario.py
+scripts/run_tests.sh
+scripts/extract_menu.py
+scripts/smart_update.py
+scripts/publish_instagram.py
+readme2.md
 NON_SERVE/

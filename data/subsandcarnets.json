@@ -80,9 +80,9 @@
       "tariffa_base": 7.5,
       "min_isee": 75000.0,
       "max_isee": 100000.0,
-      "prezzo_totale": 27.5,
+      "prezzo_totale": 37.5,
       "pasti_omaggio": 1,
-      "original_label": "5 pasti tariffa Euro 7,50: Euro 27,50 + 1 pasto omaggio"
+      "original_label": "5 pasti tariffa Euro 7,50: Euro 37,50 + 1 pasto omaggio"
     },
     {
       "pasti_acquistati": 5,

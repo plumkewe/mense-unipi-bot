@@ -1,113 +1,1128 @@
 /**
- * Cloudflare Worker — mense-unipi-bot scheduler
+ * Cloudflare Worker — mense-unipi-worker
  *
- * Sostituisce i cron trigger di GitHub Actions, che possono ritardare di ore.
- * Ogni trigger UTC viene eseguito due volte (una per CET, una per CEST); il
- * Worker controlla l'ora italiana reale prima di fare la chiamata API.
+ * Gestisce:
+ * - Cron unico orario ("0 * * * *") con dispatch su ora reale Europe/Rome (zero dst_update.yml):
+ *     00:xx IT -> scraping server-side menu DSU (con SHA-256 content_hash -> 0 write se invariato)
+ *     01:xx IT -> trigger workflow_dispatch generate_images.yml (branch orfano 'posts')
+ *     09:xx IT -> pubblicazione Instagram via Meta Graph API (URL raw branch 'posts', lock su D1)
+ * - API REST D1:
+ *     GET  /api/bootstrap?site=unipi         (ETag / 304 Not Modified, contratto bot.py)
+ *     GET  /api/menu?site=unipi&date=...     (menu singolo giorno o range)
+ *     GET  /api/dish/:id_or_code?lang=it|en  (ingredienti esplosi ricorsivamente dai STO + disclaimer)
+ *     GET  /api/canteens?site=unipi          (sedi, coordinate, orari, chiusure)
+ *     GET  /api/rates                        (tariffe ISEE, combinazioni, abbonamenti/carnet)
+ *     GET  /api/shortcuts                    (compatibilità Siri / Comandi Rapidi)
+ *     GET  /api/status                       (health + counts + ultimo scrape_runs)
+ *     GET  /api/user/settings?telegram_id=.. (protetto: profilo condiviso user_profiles + preferenze)
+ *     POST /api/user/settings                (protetto: sync non distruttivo detected_lang vs lang)
+ *     POST /api/admin/scrape                 (protetto: forza scraping menu)
+ *     POST /api/admin/publish-ig             (protetto: forza publish IG)
  *
- * Il matching usa una tolleranza di ±10 minuti per gestire ritardi dei cron
- * di Cloudflare Workers (che non garantiscono esecuzione al minuto esatto).
- *
- * Secrets richiesti (wrangler secret put):
- *   GITHUB_TOKEN  — Personal Access Token con permesso "workflow"
+ * Secrets opzionali/richiesti (wrangler secret put):
+ *   BOT_SECRET      — shared secret per endpoint /api/user/settings e /api/admin/*
+ *   GITHUB_TOKEN    — PAT con permesso workflow_dispatch (per generate_images.yml)
+ *   IG_ACCESS_TOKEN — token Meta Graph API (opzionale finché il publish gira su Worker)
+ *   IG_USER_ID      — user ID Instagram Business
  */
 
-const GITHUB_OWNER = 'plumkewe';
-const GITHUB_REPO  = 'mense-unipi-bot';
-const BRANCH       = 'main';
-
-// Mappa diretta per associare ciascun cron (sia CEST che CET) al relativo workflow.
-// In questo modo l'esecuzione del trigger garantisce sempre il lancio del workflow corretto,
-// evitando che disallineamenti di fuso o tolleranze rigide scartino le run.
-const CRON_TO_WORKFLOW = {
-  // update_menu (00:00 IT)
-  '0 22 * * *':  'update_menu.yml',        // CEST
-  '0 23 * * *':  'update_menu.yml',        // CET
-
-  // generate_images (01:21 IT)
-  '21 23 * * *': 'generate_images.yml',    // CEST
-  '21 0 * * *':  'generate_images.yml',    // CET
-
-  // publish_instagram (09:17 IT)
-  '17 7 * * *':  'publish_instagram.yml',  // CEST
-  '17 8 * * *':  'publish_instagram.yml',  // CET
+const SUPPORTED_LANGS = new Set(["it", "en"]);
+const DEFAULT_LANG = "it";
+const NON_IT_FALLBACK_LANG = "en";
+const COURSE_ORDER = {
+  Salati: 1,
+  "Primi Piatti": 2,
+  "Secondi Piatti": 3,
+  Contorni: 4,
+  Insalatone: 5,
+};
+const DAY_OFFSETS = {
+  lunedi: 0,
+  martedi: 1,
+  mercoledi: 2,
+  giovedi: 3,
+  venerdi: 4,
+  sabato: 5,
+  domenica: 6,
+};
+const DISCLAIMERS = {
+  it: "Tutti i piatti prodotti dalle mense DSU sono preparati in ambienti comuni. Non si esclude la contaminazione crociata con i principali allergeni. Solo i pasti per celiaci seguono un ricettario e un centro cottura dedicati.",
+  en: "All dishes prepared in DSU canteens are cooked in shared environments. Cross-contamination with major allergens cannot be ruled out. Only celiac-certified meals use a dedicated recipe book and kitchen.",
 };
 
-// Orari in ora italiana (Europe/Rome) → fallback se event.cron non corrisponde
-const SCHEDULES = [
-  { hour: 0,  minute: 0,  workflow: 'update_menu.yml'       },
-  { hour: 1,  minute: 21, workflow: 'generate_images.yml'   },
-  { hour: 9,  minute: 17, workflow: 'publish_instagram.yml' },
-];
+// ============================================================================
+// UTILITY DI BASE (CORS STRETTO, AUTH, ORIGIN CHECK, LANG, DATE, HASH)
+// ============================================================================
 
-// Tolleranza in minuti per il fallback
-const TOLERANCE_MINUTES = 20;
-
-/**
- * Calcola la differenza in minuti tra due orari (gestisce il wrap a mezzanotte).
- */
-function minutesDiff(h1, m1, h2, m2) {
-  const t1 = h1 * 60 + m1;
-  const t2 = h2 * 60 + m2;
-  const diff = Math.abs(t1 - t2);
-  return Math.min(diff, 1440 - diff);
+function getAllowedOrigin(env) {
+  return String(env.ALLOWED_WEB_ORIGIN || "https://unipi.lamappa.org").replace(/\/+$/, "");
 }
 
-async function triggerWorkflow(token, workflow, inputs = {}) {
-  const url = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/actions/workflows/${workflow}/dispatches`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${token}`,
-      'Accept':        'application/vnd.github+json',
-      'Content-Type':  'application/json',
-      'User-Agent':    'mense-unipi-bot-cloudflare-worker',
-    },
-    body: JSON.stringify({ ref: BRANCH, inputs }),
-  });
-
-  if (!res.ok) {
-    const body = await res.text();
-    throw new Error(`GitHub API ${res.status}: ${body}`);
+function getCorsHeadersForOrigin(origin, allowedOrigin) {
+  const base = {
+    "Access-Control-Allow-Methods": "GET, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, If-None-Match",
+    Vary: "Origin",
+  };
+  if (origin && origin.replace(/\/+$/, "") === allowedOrigin) {
+    base["Access-Control-Allow-Origin"] = allowedOrigin;
   }
+  return base;
 }
 
-export default {
-  async scheduled(event, env, ctx) {
-    const now = new Date();
-    const cron = event?.cron;
-
-    // 1. Risoluzione primaria diretta tramite cron trigger
-    if (cron && CRON_TO_WORKFLOW[cron]) {
-      const workflow = CRON_TO_WORKFLOW[cron];
-      await triggerWorkflow(env.GITHUB_TOKEN, workflow);
-      console.log(`[${now.toISOString()}] Triggered ${workflow} via cron "${cron}"`);
-      return;
+function isAllowedWebCaller(request, env) {
+  const allowedOrigin = getAllowedOrigin(env);
+  const origin = (request.headers.get("Origin") || "").trim();
+  if (origin) {
+    return origin.replace(/\/+$/, "") === allowedOrigin;
+  }
+  const referer = (request.headers.get("Referer") || "").trim();
+  if (referer) {
+    try {
+      return new URL(referer).origin === allowedOrigin;
+    } catch {
+      return false;
     }
+  }
+  return false;
+}
 
-    // 2. Fallback con orario italiano reale (Europe/Rome)
-    const parts = new Intl.DateTimeFormat('it-IT', {
-      timeZone: 'Europe/Rome',
-      hour:     '2-digit',
-      minute:   '2-digit',
-      hour12:   false,
-    }).formatToParts(now);
+function jsonResponse(data, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      ...extraHeaders,
+    },
+  });
+}
 
-    const hour   = parseInt(parts.find(p => p.type === 'hour').value,   10);
-    const minute = parseInt(parts.find(p => p.type === 'minute').value, 10);
+function normalizeLang(candidate) {
+  if (!candidate) return null;
+  const code = String(candidate).replace(/_/g, "-").split("-")[0].trim().toLowerCase();
+  if (!code) return null;
+  if (SUPPORTED_LANGS.has(code)) return code;
+  return NON_IT_FALLBACK_LANG;
+}
 
-    let triggered = false;
+function normName(text) {
+  return String(text || "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, " ")
+    .trim();
+}
 
-    for (const schedule of SCHEDULES) {
-      if (minutesDiff(schedule.hour, schedule.minute, hour, minute) <= TOLERANCE_MINUTES) {
-        await triggerWorkflow(env.GITHUB_TOKEN, schedule.workflow);
-        console.log(`[${now.toISOString()}] Triggered ${schedule.workflow} via fallback (Italian time ${hour}:${String(minute).padStart(2, '0')}, scheduled ${schedule.hour}:${String(schedule.minute).padStart(2, '0')})`);
-        triggered = true;
+function getRomeNowParts(now = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Europe/Rome",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).formatToParts(now);
+  const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+  const hour = parseInt(map.hour, 10) % 24;
+  const minute = parseInt(map.minute, 10);
+  const dateIso = `${map.year}-${map.month}-${map.day}`;
+  return { year: parseInt(map.year, 10), month: parseInt(map.month, 10), day: parseInt(map.day, 10), hour, minute, dateIso };
+}
+
+function getMondayIso(dateIso) {
+  const [y, m, d] = dateIso.split("-").map((x) => parseInt(x, 10));
+  const dt = new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
+  const dow = (dt.getUTCDay() + 6) % 7; // 0=Mon..6=Sun
+  dt.setUTCDate(dt.getUTCDate() - dow);
+  return dt.toISOString().slice(0, 10);
+}
+
+function addDaysIso(dateIso, days) {
+  const [y, m, d] = dateIso.split("-").map((x) => parseInt(x, 10));
+  const dt = new Date(Date.UTC(y, m - 1, d + days, 12, 0, 0));
+  return dt.toISOString().slice(0, 10);
+}
+
+function timingSafeEqual(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+function isAuthorized(request, env) {
+  const expected = String(env.BOT_SECRET || env.TELEGRAM_TOKEN || "").trim();
+  if (!expected) return false;
+  const auth = request.headers.get("Authorization") || "";
+  const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+  const headerSecret = (request.headers.get("X-Bot-Secret") || "").trim();
+  return timingSafeEqual(bearer, expected) || timingSafeEqual(headerSecret, expected);
+}
+
+async function sha256Hex(str) {
+  const buf = new TextEncoder().encode(str);
+  const hash = await crypto.subtle.digest("SHA-256", buf);
+  return Array.from(new Uint8Array(hash))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function stripTags(html) {
+  return String(html || "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#0?39;/gi, "'")
+    .replace(/&apos;/gi, "'")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&agrave;/gi, "à")
+    .replace(/&egrave;/gi, "è")
+    .replace(/&eacute;/gi, "é")
+    .replace(/&igrave;/gi, "ì")
+    .replace(/&ograve;/gi, "ò")
+    .replace(/&ugrave;/gi, "ù")
+    .replace(/&Agrave;/g, "À")
+    .replace(/&Egrave;/g, "È")
+    .replace(/&Eacute;/g, "É")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+// ============================================================================
+// PARSER HTML MENU SETTIMANALE DSU (esportabile per test Node)
+// ============================================================================
+
+export function parseMenuHtml(html, dsuBaseUrl = "https://canteen.dsutoscana.cloud") {
+  const result = {};
+  const src = String(html || "");
+  const sectionRe = /<div[^>]*class="[^"]*tipo_pasto_settimanale[^"]*"[^>]*data-tipo-pasto="([^"]+)"[^>]*>([\s\S]*?)(?=<div[^>]*class="[^"]*tipo_pasto_settimanale|$)/gi;
+  let secMatch;
+
+  while ((secMatch = sectionRe.exec(src)) !== null) {
+    const mealType = stripTags(secMatch[1]) || "Sconosciuto";
+    const sectionBody = secMatch[2];
+    result[mealType] = {};
+
+    const dayHeaders = [];
+    const dayRe = /<th[^>]*class="[^"]*giorno_della_settimana[^"]*"[^>]*>([\s\S]*?)<\/th>/gi;
+    let dMatch;
+    while ((dMatch = dayRe.exec(sectionBody)) !== null) {
+      dayHeaders.push(stripTags(dMatch[1]));
+    }
+    for (const day of dayHeaders) result[mealType][day] = {};
+
+    const rowRe = /<tr[^>]*class="[^"]*portata[^"]*"[^>]*>([\s\S]*?)<\/tr>/gi;
+    let rMatch;
+    while ((rMatch = rowRe.exec(sectionBody)) !== null) {
+      const rowBody = rMatch[1];
+      const thMatch = /<th[^>]*>([\s\S]*?)<\/th>/i.exec(rowBody);
+      if (!thMatch) continue;
+      const courseName = stripTags(thMatch[1]);
+      if (!courseName) continue;
+
+      const tdRe = /<td[^>]*>([\s\S]*?)<\/td>/gi;
+      let tdMatch;
+      let colIdx = 0;
+      while ((tdMatch = tdRe.exec(rowBody)) !== null) {
+        if (colIdx >= dayHeaders.length) break;
+        const dayKey = dayHeaders[colIdx++];
+        const cellBody = tdMatch[1];
+        const dishes = [];
+        const pRe = /<p[^>]*class="[^"]*piatto_inline[^"]*"[^>]*>([\s\S]*?)<\/p>/gi;
+        let pMatch;
+        while ((pMatch = pRe.exec(cellBody)) !== null) {
+          const pBody = pMatch[1];
+          const text = stripTags(pBody);
+          if (!text) continue;
+          const aMatch = /href="([^"]+)"/i.exec(pBody);
+          let path = null;
+          let fullLink = null;
+          if (aMatch) {
+            const rawHref = aMatch[1].trim();
+            if (rawHref.startsWith("http")) {
+              try {
+                const u = new URL(rawHref);
+                path = u.pathname;
+              } catch {
+                path = null;
+              }
+              fullLink = `${dsuBaseUrl}/menu#cbp=${rawHref}`;
+            } else {
+              path = rawHref.startsWith("/") ? rawHref : `/${rawHref}`;
+              fullLink = `${dsuBaseUrl}/menu#cbp=${dsuBaseUrl}${path}`;
+            }
+          }
+          dishes.push({ name: text, path, link: fullLink });
+        }
+        if (dishes.length > 0) {
+          result[mealType][dayKey][courseName] = dishes;
+        }
+      }
+    }
+  }
+  return result;
+}
+
+export async function computeMealHash(mealData) {
+  const canonical = {};
+  for (const cat of Object.keys(mealData).sort()) {
+    const dishes = mealData[cat];
+    if (!Array.isArray(dishes) || dishes.length === 0) continue;
+    canonical[cat] = dishes
+      .map((d) => ({
+        n: normName(d.name),
+        a: [...new Set(d.available_at || [])].sort(),
+        l: d.path || "",
+      }))
+      .sort((x, y) => x.n.localeCompare(y.n));
+  }
+  return sha256Hex(JSON.stringify(canonical));
+}
+
+function buildDsuLink(path, dsuBaseUrl = "https://canteen.dsutoscana.cloud") {
+  if (!path) return null;
+  if (path.startsWith("http")) return `${dsuBaseUrl}/menu#cbp=${path}`;
+  return `${dsuBaseUrl}/menu#cbp=${dsuBaseUrl}${path.startsWith("/") ? path : "/" + path}`;
+}
+
+function extractDsuPiattoId(path) {
+  const m = /\/piatto\/(\d+)-/.exec(String(path || ""));
+  return m ? parseInt(m[1], 10) : null;
+}
+
+// ============================================================================
+// SCRAPING SERVER-SIDE SU D1 (CON DIFF content_hash)
+// ============================================================================
+
+async function initDsuSession(canteenUrl) {
+  const res = await fetch(canteenUrl, {
+    headers: {
+      "User-Agent": "Mozilla/5.0 (compatible; mense-unipi-worker/1.0)",
+    },
+  });
+  const cookies = typeof res.headers.getSetCookie === "function"
+    ? res.headers.getSetCookie()
+    : (res.headers.get("set-cookie") ? [res.headers.get("set-cookie")] : []);
+  return cookies.map((c) => c.split(";")[0]).filter(Boolean).join("; ");
+}
+
+async function fetchDsuWeek(dsuBaseUrl, cookieHeader, timestampSec, tipoMenuId) {
+  const body = new URLSearchParams({
+    timestamp_selezionato: String(timestampSec),
+    tipo_menu_id: String(tipoMenuId),
+  });
+  const res = await fetch(`${dsuBaseUrl}/ajax_tools/get_week`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      "X-Requested-With": "XMLHttpRequest",
+      "User-Agent": "Mozilla/5.0 (compatible; mense-unipi-worker/1.0)",
+      ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+    },
+    body: body.toString(),
+  });
+  if (!res.ok) return null;
+  return res.json();
+}
+
+async function runMenuScrape(env, targetSite = null) {
+  const db = env.DB;
+  const startedMs = Date.now();
+  const dsuBaseUrl = String(env.DSU_BASE_URL || "https://canteen.dsutoscana.cloud").replace(/\/+$/, "");
+  const maxEmptyWeeks = parseInt(env.MAX_EMPTY_WEEKS || "4", 10);
+  const { dateIso: todayIso } = getRomeNowParts(new Date(startedMs));
+  const startMonday = getMondayIso(todayIso);
+
+  const siteFilter = targetSite ? "AND site_id = ?" : "";
+  const canteensQuery = db.prepare(
+    `SELECT canteen_id, site_id, name, menu_url, tipo_menu_id FROM canteens WHERE is_active = 1 AND menu_url IS NOT NULL ${siteFilter} ORDER BY site_id, sort_order`
+  );
+  const { results: canteens } = targetSite
+    ? await canteensQuery.bind(targetSite).all()
+    : await canteensQuery.all();
+
+  // Aggrega per site_id -> date_iso -> meal_type -> course -> Map(nameNorm -> item)
+  const aggregated = new Map();
+  let errorMsg = null;
+
+  for (const canteen of canteens || []) {
+    try {
+      const cookie = await initDsuSession(canteen.menu_url);
+      let currentMonday = startMonday;
+      let emptyStreak = 0;
+
+      for (let w = 0; w < 24; w++) {
+        const [y, m, d] = currentMonday.split("-").map((x) => parseInt(x, 10));
+        const tsSec = Math.floor(Date.UTC(y, m - 1, d, 12, 0, 0) / 1000);
+        const data = await fetchDsuWeek(dsuBaseUrl, cookie, tsSec, canteen.tipo_menu_id || 3);
+
+        let weekHasData = false;
+        if (data && data.status === "success" && data.visualizzazione_settimanale) {
+          const parsed = parseMenuHtml(data.visualizzazione_settimanale, dsuBaseUrl);
+          for (const [mealType, daysObj] of Object.entries(parsed)) {
+            if (mealType !== "Pranzo" && mealType !== "Cena") continue;
+            for (const [dayLabel, coursesObj] of Object.entries(daysObj)) {
+              const firstWord = normName(dayLabel.split(/\s+/)[0]).toLowerCase();
+              const offset = DAY_OFFSETS[firstWord];
+              if (offset === undefined) continue;
+              const dateIso = addDaysIso(currentMonday, offset);
+              if (dateIso < todayIso) continue;
+
+              for (const [courseKey, dishes] of Object.entries(coursesObj)) {
+                if (!Array.isArray(dishes) || dishes.length === 0) continue;
+                weekHasData = true;
+                const dayKey = `${canteen.site_id}|${dateIso}|${mealType}`;
+                if (!aggregated.has(dayKey)) aggregated.set(dayKey, {});
+                const coursesMap = aggregated.get(dayKey);
+                if (!coursesMap[courseKey]) coursesMap[courseKey] = new Map();
+                const dMap = coursesMap[courseKey];
+
+                for (const dish of dishes) {
+                  const nNorm = normName(dish.name);
+                  if (!nNorm) continue;
+                  if (!dMap.has(nNorm)) {
+                    dMap.set(nNorm, {
+                      name_it: dish.name.trim().toUpperCase(),
+                      name_norm: nNorm,
+                      path: dish.path || null,
+                      dsu_piatto_id: extractDsuPiattoId(dish.path),
+                      available_at: new Set(),
+                      canteen_ids: new Set(),
+                    });
+                  }
+                  const entry = dMap.get(nNorm);
+                  entry.available_at.add(canteen.name);
+                  entry.canteen_ids.add(canteen.canteen_id);
+                  if (!entry.path && dish.path) entry.path = dish.path;
+                  if (!entry.dsu_piatto_id && dish.path) entry.dsu_piatto_id = extractDsuPiattoId(dish.path);
+                }
+              }
+            }
+          }
+        }
+
+        if (weekHasData) {
+          emptyStreak = 0;
+        } else {
+          if (data && JSON.stringify(data.errors || "").includes("NOSEASON")) break;
+          emptyStreak++;
+          if (emptyStreak >= maxEmptyWeeks) break;
+        }
+        currentMonday = addDaysIso(currentMonday, 7);
+      }
+    } catch (e) {
+      errorMsg = `${canteen.canteen_id}: ${e.message}`;
+    }
+  }
+
+  // Confronta content_hash con menu_days esistenti: scrivi SOLO i giorni cambiati
+  const { results: existingDays } = await db
+    .prepare("SELECT menu_day_id, site_id, date_iso, meal_type, content_hash FROM menu_days WHERE date_iso >= ?")
+    .bind(todayIso)
+    .all();
+  const existingMap = new Map(
+    (existingDays || []).map((r) => [`${r.site_id}|${r.date_iso}|${r.meal_type}`, r])
+  );
+
+  // Carica mappa dishes esistente
+  const { results: existingDishes } = await db.prepare("SELECT dish_id, name_norm FROM dishes").all();
+  const dishIdByNorm = new Map((existingDishes || []).map((r) => [r.name_norm, r.dish_id]));
+
+  let daysChecked = 0;
+  let daysUpdated = 0;
+  let dishesSeen = 0;
+  const nowMs = Date.now();
+
+  for (const [dayKey, coursesObj] of aggregated.entries()) {
+    daysChecked++;
+    const [siteId, dateIso, mealType] = dayKey.split("|");
+    const mealDataForHash = {};
+    for (const [cat, dMap] of Object.entries(coursesObj)) {
+      mealDataForHash[cat] = [...dMap.values()].map((d) => {
+        dishesSeen++;
+        return { name: d.name_it, path: d.path, available_at: [...d.available_at] };
+      });
+    }
+    const newHash = await computeMealHash(mealDataForHash);
+    const prev = existingMap.get(dayKey);
+    if (prev && prev.content_hash === newHash) continue;
+
+    // Assicura che tutti i piatti siano in `dishes` (agganciando `recipes` se esiste match)
+    for (const dMap of Object.values(coursesObj)) {
+      for (const d of dMap.values()) {
+        if (!dishIdByNorm.has(d.name_norm)) {
+          const rec = await db
+            .prepare("SELECT recipe_code FROM recipes WHERE recipe_kind = 'dish' AND name_norm = ? LIMIT 1")
+            .bind(d.name_norm)
+            .first();
+          const ins = await db
+            .prepare(
+              "INSERT INTO dishes (dsu_piatto_id, name_it, name_norm, recipe_code, updated_at_ms) VALUES (?, ?, ?, ?, ?) " +
+                "ON CONFLICT(name_norm) DO UPDATE SET dsu_piatto_id = COALESCE(dishes.dsu_piatto_id, excluded.dsu_piatto_id), " +
+                "recipe_code = COALESCE(dishes.recipe_code, excluded.recipe_code), updated_at_ms = excluded.updated_at_ms " +
+                "RETURNING dish_id"
+            )
+            .bind(d.dsu_piatto_id, d.name_it, d.name_norm, rec ? rec.recipe_code : null, nowMs)
+            .first();
+          if (ins && ins.dish_id) dishIdByNorm.set(d.name_norm, ins.dish_id);
+        }
       }
     }
 
-    if (!triggered) {
-      console.log(`[${now.toISOString()}] Nessun workflow da triggerare (cron: "${cron}", Italian time ${hour}:${String(minute).padStart(2, '0')})`);
+    const dayRow = await db
+      .prepare(
+        "INSERT INTO menu_days (site_id, date_iso, meal_type, content_hash, updated_at_ms) VALUES (?, ?, ?, ?, ?) " +
+          "ON CONFLICT(site_id, date_iso, meal_type) DO UPDATE SET content_hash = excluded.content_hash, updated_at_ms = excluded.updated_at_ms " +
+          "RETURNING menu_day_id"
+      )
+      .bind(siteId, dateIso, mealType, newHash, nowMs)
+      .first();
+    const menuDayId = dayRow.menu_day_id;
+
+    await db.prepare("DELETE FROM menu_items WHERE menu_day_id = ?").bind(menuDayId).run();
+    for (const [cat, dMap] of Object.entries(coursesObj)) {
+      const cOrder = COURSE_ORDER[cat] || 99;
+      for (const d of dMap.values()) {
+        const dishId = dishIdByNorm.get(d.name_norm);
+        if (!dishId) continue;
+        const miRow = await db
+          .prepare(
+            "INSERT INTO menu_items (menu_day_id, course_key, course_order, dish_id, dsu_link_path) VALUES (?, ?, ?, ?, ?) RETURNING menu_item_id"
+          )
+          .bind(menuDayId, cat, cOrder, dishId, d.path)
+          .first();
+        if (miRow && miRow.menu_item_id && d.canteen_ids.size > 0) {
+          const stmts = [...d.canteen_ids].map((cid) =>
+            db.prepare("INSERT OR IGNORE INTO menu_item_canteens (menu_item_id, canteen_id) VALUES (?, ?)").bind(miRow.menu_item_id, cid)
+          );
+          await db.batch(stmts);
+        }
+      }
+    }
+    daysUpdated++;
+  }
+
+  if (daysUpdated > 0) {
+    await db
+      .prepare("INSERT OR REPLACE INTO dataset_meta (key, value, updated_at_ms) VALUES ('bootstrap_version', ?, ?)")
+      .bind(String(nowMs), nowMs)
+      .run();
+  }
+
+  const finishedMs = Date.now();
+  const status = errorMsg ? (daysChecked > 0 ? "partial" : "error") : "success";
+  await db
+    .prepare(
+      "INSERT INTO scrape_runs (job_type, site_id, started_at_ms, finished_at_ms, duration_ms, days_checked, days_updated, dishes_seen, status, error_message) " +
+        "VALUES ('menu', ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+    .bind(targetSite, startedMs, finishedMs, finishedMs - startedMs, daysChecked, daysUpdated, dishesSeen, status, errorMsg)
+    .run();
+
+  return { ok: status !== "error", status, days_checked: daysChecked, days_updated: daysUpdated, dishes_seen: dishesSeen, error: errorMsg };
+}
+
+// ============================================================================
+// QUERY BUILDER PER API (BOOTSTRAP, MENU, DISH, CANTEENS, RATES, SHORTCUTS)
+// ============================================================================
+
+async function loadCanteensPayload(db, siteId) {
+  const { results: cRows } = await db
+    .prepare(
+      "SELECT canteen_id, site_id, name, short_name, lat, lon, seats, services_json, website_url, menu_url " +
+        "FROM canteens WHERE is_active = 1 AND site_id = ? ORDER BY sort_order"
+    )
+    .bind(siteId)
+    .all();
+
+  const { results: hRows } = await db
+    .prepare(
+      "SELECT ch.canteen_id, ch.service_type, ch.weekday, ch.opens_at, ch.closes_at " +
+        "FROM canteen_hours ch JOIN canteens c ON c.canteen_id = ch.canteen_id " +
+        "WHERE c.site_id = ? ORDER BY ch.canteen_id, ch.service_type, ch.weekday, ch.slot_order"
+    )
+    .bind(siteId)
+    .all();
+
+  const hoursByCanteen = new Map();
+  for (const h of hRows || []) {
+    if (!hoursByCanteen.has(h.canteen_id)) hoursByCanteen.set(h.canteen_id, {});
+    const svcMap = hoursByCanteen.get(h.canteen_id);
+    if (!svcMap[h.service_type]) svcMap[h.service_type] = {};
+    const wdKey = String(h.weekday);
+    if (!svcMap[h.service_type][wdKey]) svcMap[h.service_type][wdKey] = [];
+    svcMap[h.service_type][wdKey].push(`${h.opens_at}-${h.closes_at}`);
+  }
+
+  return (cRows || []).map((c) => ({
+    id: c.canteen_id,
+    name: c.name,
+    coordinates: { lat: c.lat, lon: c.lon },
+    seats: c.seats,
+    services: JSON.parse(c.services_json || "[]"),
+    website: c.website_url,
+    today_menu_url: c.menu_url,
+    opening_hours: hoursByCanteen.get(c.canteen_id) || {},
+  }));
+}
+
+async function loadFestePayload(db, siteId) {
+  const { results } = await db
+    .prepare(
+      "SELECT cl.canteen_id, cl.start_date, cl.end_date, cl.status " +
+        "FROM closures cl JOIN canteens c ON c.canteen_id = cl.canteen_id " +
+        "WHERE c.site_id = ? ORDER BY cl.canteen_id, cl.start_date"
+    )
+    .bind(siteId)
+    .all();
+  const out = {};
+  for (const r of results || []) {
+    if (!out[r.canteen_id]) out[r.canteen_id] = [];
+    out[r.canteen_id].push({ start_date: r.start_date, end_date: r.end_date, status: r.status });
+  }
+  return out;
+}
+
+async function loadMenuPayload(db, siteId, fromDate, toDate = null, dsuBaseUrl = "https://canteen.dsutoscana.cloud") {
+  const params = [siteId, fromDate];
+  let rangeClause = "AND md.date_iso >= ?";
+  if (toDate) {
+    rangeClause += " AND md.date_iso <= ?";
+    params.push(toDate);
+  }
+  const { results } = await db
+    .prepare(
+      `SELECT md.date_iso, md.meal_type, mi.course_key, d.name_it, d.dsu_piatto_id, d.recipe_code, mi.dsu_link_path,
+              GROUP_CONCAT(c.name, '||') AS canteen_names
+       FROM menu_days md
+       JOIN menu_items mi ON mi.menu_day_id = md.menu_day_id
+       JOIN dishes d ON d.dish_id = mi.dish_id
+       LEFT JOIN menu_item_canteens mic ON mic.menu_item_id = mi.menu_item_id
+       LEFT JOIN canteens c ON c.canteen_id = mic.canteen_id
+       WHERE md.site_id = ? ${rangeClause}
+       GROUP BY mi.menu_item_id
+       ORDER BY md.date_iso, md.meal_type, mi.course_order, d.name_it`
+    )
+    .bind(...params)
+    .all();
+
+  const menu = {};
+  for (const r of results || []) {
+    if (!menu[r.date_iso]) menu[r.date_iso] = { date: r.date_iso };
+    if (!menu[r.date_iso][r.meal_type]) menu[r.date_iso][r.meal_type] = {};
+    if (!menu[r.date_iso][r.meal_type][r.course_key]) menu[r.date_iso][r.meal_type][r.course_key] = [];
+    menu[r.date_iso][r.meal_type][r.course_key].push({
+      name: r.name_it,
+      dsu_piatto_id: r.dsu_piatto_id,
+      recipe_code: r.recipe_code,
+      link: buildDsuLink(r.dsu_link_path, dsuBaseUrl),
+      available_at: r.canteen_names ? r.canteen_names.split("||").sort() : [],
+    });
+  }
+  return menu;
+}
+
+async function loadRatesPayload(db) {
+  const { results: rateRows } = await db
+    .prepare("SELECT * FROM rates ORDER BY sort_order, rate_id")
+    .all();
+  const { results: comboRows } = await db
+    .prepare("SELECT combo_key, description_it, description_en FROM meal_combinations")
+    .all();
+  const rates = (rateRows || []).map((r) => ({
+    min_isee: r.min_isee,
+    max_isee: r.max_isee,
+    scholarship: Boolean(r.is_scholarship),
+    pasto_completo: r.pasto_completo,
+    pasto_ridotto_a: r.pasto_ridotto_a,
+    pasto_ridotto_b: r.pasto_ridotto_b,
+    pasto_ridotto_c: r.pasto_ridotto_c,
+    original_label: r.label_it,
+  }));
+  const combinations = {};
+  for (const c of comboRows || []) combinations[c.combo_key] = c.description_it;
+  return { rates, combinations };
+}
+
+async function handleDishLookup(db, identifier, lang) {
+  const raw = decodeURIComponent(identifier).trim();
+  const isRecipeCode = /^(PTO|STO)\d{5}$/i.test(raw);
+  const isNum = /^\d+$/.test(raw);
+
+  let dish = null;
+  let recipe = null;
+  if (isRecipeCode) {
+    recipe = await db
+      .prepare("SELECT * FROM recipes WHERE recipe_code = ?")
+      .bind(raw.toUpperCase())
+      .first();
+    if (recipe) {
+      dish = await db.prepare("SELECT * FROM dishes WHERE recipe_code = ? LIMIT 1").bind(recipe.recipe_code).first();
+    }
+  } else if (isNum) {
+    dish = await db
+      .prepare("SELECT * FROM dishes WHERE dsu_piatto_id = ? OR dish_id = ? LIMIT 1")
+      .bind(parseInt(raw, 10), parseInt(raw, 10))
+      .first();
+    if (dish && dish.recipe_code) {
+      recipe = await db.prepare("SELECT * FROM recipes WHERE recipe_code = ?").bind(dish.recipe_code).first();
+    }
+  } else {
+    dish = await db.prepare("SELECT * FROM dishes WHERE name_norm = ? LIMIT 1").bind(normName(raw)).first();
+    if (dish && dish.recipe_code) {
+      recipe = await db.prepare("SELECT * FROM recipes WHERE recipe_code = ?").bind(dish.recipe_code).first();
+    }
+  }
+
+  if (!dish && !recipe) {
+    return { ok: false, error: "dish_not_found" };
+  }
+
+  const recipeCode = recipe ? recipe.recipe_code : null;
+  let translatedName = null;
+  let ingredients = [];
+  if (recipeCode) {
+    const tr = await db
+      .prepare("SELECT name, description FROM recipe_i18n WHERE recipe_code = ? AND lang = ?")
+      .bind(recipeCode, lang)
+      .first();
+    if (tr) translatedName = tr.name;
+
+    const { results: ingRows } = await db
+      .prepare(
+        `WITH RECURSIVE tree(code, depth) AS (
+           SELECT ?, 0
+           UNION ALL
+           SELECT rc.sub_recipe_code, t.depth + 1
+           FROM tree t
+           JOIN recipe_components rc ON rc.recipe_code = t.code
+           WHERE rc.component_type = 'sub_recipe' AND t.depth < 4
+         )
+         SELECT DISTINCT i.ingredient_code, i.display_name_it, ii.display_name AS display_name_loc,
+                         i.has_allergen, i.has_datasheet, i.allergen_tags_json
+         FROM tree t
+         JOIN recipe_components rc ON rc.recipe_code = t.code AND rc.component_type = 'ingredient'
+         JOIN ingredients i ON i.ingredient_code = rc.ingredient_code
+         LEFT JOIN ingredient_i18n ii ON ii.ingredient_code = i.ingredient_code AND ii.lang = ?
+         ORDER BY i.display_name_it`
+      )
+      .bind(recipeCode, lang)
+      .all();
+
+    ingredients = (ingRows || []).map((i) => ({
+      code: i.ingredient_code,
+      name: (lang !== "it" && i.display_name_loc) ? i.display_name_loc : i.display_name_it,
+      has_allergen: Boolean(i.has_allergen),
+      has_datasheet: Boolean(i.has_datasheet),
+      allergen_tags: JSON.parse(i.allergen_tags_json || "[]"),
+    }));
+  } else if (dish) {
+    const dTr = await db
+      .prepare("SELECT name FROM dish_i18n WHERE dish_id = ? AND lang = ?")
+      .bind(dish.dish_id, lang)
+      .first();
+    if (dTr) translatedName = dTr.name;
+  }
+
+  return {
+    ok: true,
+    dish: {
+      dish_id: dish ? dish.dish_id : null,
+      dsu_piatto_id: dish ? dish.dsu_piatto_id : null,
+      recipe_code: recipeCode,
+      name_it: (dish && dish.name_it) || (recipe && recipe.name_it) || raw,
+      name: translatedName || (dish && dish.name_it) || (recipe && recipe.name_it) || raw,
+      has_allergen: recipe ? Boolean(recipe.has_allergen) : null,
+      has_datasheet: recipe ? Boolean(recipe.has_datasheet) : null,
+      allergen_tags: recipe ? JSON.parse(recipe.allergen_tags_json || "[]") : [],
+      ingredients,
+    },
+    disclaimer: DISCLAIMERS[lang] || DISCLAIMERS.it,
+  };
+}
+
+// ============================================================================
+// GITHUB WORKFLOW DISPATCH & INSTAGRAM PUBLISH (BRANCH ORFANO 'posts')
+// ============================================================================
+
+async function triggerGithubWorkflow(env, workflowFile, inputs = {}) {
+  if (!env.GITHUB_TOKEN) {
+    throw new Error("GITHUB_TOKEN non configurato nei secrets del Worker");
+  }
+  const owner = env.GITHUB_OWNER || "plumkewe";
+  const repo = env.GITHUB_REPO || "mense-unipi-bot";
+  const branch = env.GITHUB_CODE_BRANCH || "main";
+  const url = `https://api.github.com/repos/${owner}/${repo}/actions/workflows/${workflowFile}/dispatches`;
+  const res = await fetch(url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${env.GITHUB_TOKEN}`,
+      Accept: "application/vnd.github+json",
+      "Content-Type": "application/json",
+      "User-Agent": "mense-unipi-worker",
+    },
+    body: JSON.stringify({ ref: branch, inputs }),
+  });
+  if (!res.ok) {
+    const txt = await res.text();
+    throw new Error(`GitHub API ${res.status}: ${txt}`);
+  }
+}
+
+async function publishInstagramFromPostsBranch(env, forceDateIso = null) {
+  if (!env.IG_ACCESS_TOKEN || !env.IG_USER_ID) {
+    return { ok: false, skipped: true, reason: "IG_ACCESS_TOKEN / IG_USER_ID non configurati" };
+  }
+  const db = env.DB;
+  const dateIso = forceDateIso || getRomeNowParts().dateIso;
+  const canteenId = env.IG_CANTEEN_ID || "martiri";
+  const existing = await db
+    .prepare("SELECT status, ig_media_id FROM published_posts WHERE date_iso = ? AND canteen_id = ?")
+    .bind(dateIso, canteenId)
+    .first();
+  if (existing && existing.status === "published" && !forceDateIso) {
+    return { ok: true, skipped: true, reason: "already_published", ig_media_id: existing.ig_media_id };
+  }
+
+  const owner = env.GITHUB_OWNER || "plumkewe";
+  const repo = env.GITHUB_REPO || "mense-unipi-bot";
+  const postsBranch = env.GITHUB_POSTS_BRANCH || "posts";
+  const dateCompact = dateIso.replace(/-/g, "");
+  const candidateUrls = [
+    `https://raw.githubusercontent.com/${owner}/${repo}/${postsBranch}/${dateCompact}_pranzo_${canteenId}.jpg`,
+    `https://raw.githubusercontent.com/${owner}/${repo}/${postsBranch}/${dateCompact}_cena_${canteenId}.jpg`,
+  ];
+
+  const validUrls = [];
+  for (const url of candidateUrls) {
+    const head = await fetch(url, { method: "HEAD" });
+    if (head.ok) validUrls.push(url);
+  }
+  if (validUrls.length === 0) {
+    return { ok: false, skipped: true, reason: "no_images_found", checked: candidateUrls };
+  }
+
+  const graphBase = "https://graph.facebook.com/v22.0";
+  const caption = `Menù Mensa ${canteenId.charAt(0).toUpperCase() + canteenId.slice(1)} | ${dateIso}\n#doveunipi #cibounipibot #mensa #dsu`;
+  let containerId;
+
+  if (validUrls.length === 1) {
+    const r = await fetch(`${graphBase}/${env.IG_USER_ID}/media`, {
+      method: "POST",
+      body: new URLSearchParams({ image_url: validUrls[0], caption, access_token: env.IG_ACCESS_TOKEN }),
+    }).then((x) => x.json());
+    if (!r.id) throw new Error(`IG container error: ${JSON.stringify(r)}`);
+    containerId = r.id;
+  } else {
+    const children = [];
+    for (const u of validUrls) {
+      const r = await fetch(`${graphBase}/${env.IG_USER_ID}/media`, {
+        method: "POST",
+        body: new URLSearchParams({ image_url: u, is_carousel_item: "true", access_token: env.IG_ACCESS_TOKEN }),
+      }).then((x) => x.json());
+      if (!r.id) throw new Error(`IG carousel item error: ${JSON.stringify(r)}`);
+      children.push(r.id);
+    }
+    const r = await fetch(`${graphBase}/${env.IG_USER_ID}/media`, {
+      method: "POST",
+      body: new URLSearchParams({
+        media_type: "CAROUSEL",
+        children: children.join(","),
+        caption,
+        access_token: env.IG_ACCESS_TOKEN,
+      }),
+    }).then((x) => x.json());
+    if (!r.id) throw new Error(`IG carousel error: ${JSON.stringify(r)}`);
+    containerId = r.id;
+  }
+
+  const pub = await fetch(`${graphBase}/${env.IG_USER_ID}/media_publish`, {
+    method: "POST",
+    body: new URLSearchParams({ creation_id: containerId, access_token: env.IG_ACCESS_TOKEN }),
+  }).then((x) => x.json());
+  if (!pub.id) throw new Error(`IG publish error: ${JSON.stringify(pub)}`);
+
+  await db
+    .prepare(
+      "INSERT OR REPLACE INTO published_posts (date_iso, canteen_id, status, image_urls_json, ig_media_id, published_at_ms, error_message) " +
+        "VALUES (?, ?, 'published', ?, ?, ?, NULL)"
+    )
+    .bind(dateIso, canteenId, JSON.stringify(validUrls), String(pub.id), Date.now())
+    .run();
+
+  return { ok: true, ig_media_id: String(pub.id), urls: validUrls };
+}
+
+// ============================================================================
+// HTTP FETCH & CRON HANDLERS
+// ============================================================================
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/\/+$/, "") || "/";
+    const allowedOrigin = getAllowedOrigin(env);
+    const reqOrigin = (request.headers.get("Origin") || "").trim();
+    const webCors = getCorsHeadersForOrigin(reqOrigin, allowedOrigin);
+
+    if (request.method === "OPTIONS") {
+      if (path === "/api/today" && isAllowedWebCaller(request, env)) {
+        return new Response(null, { status: 204, headers: webCors });
+      }
+      return new Response(null, { status: 403 });
+    }
+
+    try {
+      const db = env.DB;
+      const dsuBaseUrl = String(env.DSU_BASE_URL || "https://canteen.dsutoscana.cloud").replace(/\/+$/, "");
+      const authed = isAuthorized(request, env);
+
+      // Healthcheck pubblico minimale (dettagli completi solo con BOT_SECRET)
+      if (path === "/" || path === "/api/status") {
+        if (!authed) {
+          return jsonResponse({ ok: true, service: "mense-unipi-worker" });
+        }
+        const counts = await db.batch([
+          db.prepare("SELECT COUNT(*) AS n FROM canteens WHERE is_active = 1"),
+          db.prepare("SELECT COUNT(*) AS n FROM menu_days"),
+          db.prepare("SELECT COUNT(*) AS n FROM dishes"),
+          db.prepare("SELECT COUNT(*) AS n FROM recipes"),
+          db.prepare("SELECT COUNT(*) AS n FROM ingredients"),
+          db.prepare("SELECT COUNT(*) AS n FROM user_profiles"),
+          db.prepare("SELECT value FROM dataset_meta WHERE key = 'bootstrap_version'"),
+          db.prepare("SELECT value FROM dataset_meta WHERE key = 'recipe_book_version'"),
+        ]);
+        const lastRun = await db
+          .prepare("SELECT job_type, site_id, finished_at_ms, duration_ms, days_checked, days_updated, status FROM scrape_runs ORDER BY run_id DESC LIMIT 1")
+          .first();
+        return jsonResponse({
+          ok: true,
+          service: "mense-unipi-worker",
+          bootstrap_version: counts[6]?.results?.[0]?.value || null,
+          recipe_book_version: counts[7]?.results?.[0]?.value || null,
+          counts: {
+            canteens: counts[0]?.results?.[0]?.n || 0,
+            menu_days: counts[1]?.results?.[0]?.n || 0,
+            dishes: counts[2]?.results?.[0]?.n || 0,
+            recipes: counts[3]?.results?.[0]?.n || 0,
+            ingredients: counts[4]?.results?.[0]?.n || 0,
+            user_profiles: counts[5]?.results?.[0]?.n || 0,
+          },
+          last_run: lastRun || null,
+        });
+      }
+
+      // Unico endpoint web: solo menù di OGGI di tutte le mense di Pisa (unipi.lamappa.org o BOT_SECRET)
+      if (path === "/api/today" && request.method === "GET") {
+        if (!authed && !isAllowedWebCaller(request, env)) {
+          return jsonResponse({ ok: false, error: "forbidden" }, 403, webCors);
+        }
+        const { dateIso: todayIso } = getRomeNowParts();
+        const cache = caches.default;
+        const cacheKey = new Request(`https://cache.internal/api/today/${todayIso}`, { method: "GET" });
+        const cached = await cache.match(cacheKey);
+        if (cached) {
+          const bodyText = await cached.text();
+          return new Response(bodyText, {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": "public, max-age=300",
+              "X-Edge-Cache": "HIT",
+              ...webCors,
+            },
+          });
+        }
+
+        const menu = await loadMenuPayload(db, "unipi", todayIso, todayIso, dsuBaseUrl);
+        const payload = JSON.stringify({
+          ok: true,
+          site: "unipi",
+          date: todayIso,
+          menu: menu[todayIso] || { date: todayIso },
+        });
+        ctx.waitUntil(
+          cache.put(
+            cacheKey,
+            new Response(payload, {
+              status: 200,
+              headers: {
+                "Content-Type": "application/json; charset=utf-8",
+                "Cache-Control": "public, max-age=300",
+              },
+            })
+          )
+        );
+        return new Response(payload, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "public, max-age=300",
+            "X-Edge-Cache": "MISS",
+            ...webCors,
+          },
+        });
+      }
+
+      // Da qui in poi: TUTTI gli endpoint richiedono BOT_SECRET
+      if (!authed) {
+        return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+      }
+
+      if (path === "/api/bootstrap" && request.method === "GET") {
+        const site = url.searchParams.get("site") || "unipi";
+        const verRow = await db.prepare("SELECT value FROM dataset_meta WHERE key = 'bootstrap_version'").first();
+        const version = verRow ? verRow.value : "0";
+        const etag = `"${site}-${version}"`;
+        const ifNoneMatch = (request.headers.get("If-None-Match") || "").replace(/^W\//i, "").trim();
+        if (ifNoneMatch === etag) {
+          return new Response(null, { status: 304, headers: { ETag: etag } });
+        }
+
+        const { dateIso: todayIso } = getRomeNowParts();
+        const [canteens, feste, menu, ratesData] = await Promise.all([
+          loadCanteensPayload(db, site),
+          loadFestePayload(db, site),
+          loadMenuPayload(db, site, todayIso, null, dsuBaseUrl),
+          loadRatesPayload(db),
+        ]);
+        return jsonResponse(
+          {
+            ok: true,
+            version,
+            site,
+            menu,
+            canteens,
+            feste,
+            rates: ratesData.rates,
+            combinations: ratesData.combinations,
+          },
+          200,
+          { ETag: etag, "Cache-Control": "private, max-age=300" }
+        );
+      }
+
+      if (path === "/api/menu" && request.method === "GET") {
+        const site = url.searchParams.get("site") || "unipi";
+        const dateParam = url.searchParams.get("date");
+        const from = dateParam || url.searchParams.get("from") || getRomeNowParts().dateIso;
+        const to = dateParam || url.searchParams.get("to") || null;
+        const menu = await loadMenuPayload(db, site, from, to, dsuBaseUrl);
+        return jsonResponse({ ok: true, site, from, to, menu });
+      }
+
+      if (path.startsWith("/api/dish/") && request.method === "GET") {
+        const idOrCode = path.slice("/api/dish/".length);
+        const lang = normalizeLang(url.searchParams.get("lang")) || DEFAULT_LANG;
+        const payload = await handleDishLookup(db, idOrCode, lang);
+        return jsonResponse(payload, payload.ok ? 200 : 404);
+      }
+
+      if (path === "/api/canteens" && request.method === "GET") {
+        const site = url.searchParams.get("site") || "unipi";
+        const [canteens, feste] = await Promise.all([loadCanteensPayload(db, site), loadFestePayload(db, site)]);
+        return jsonResponse({ ok: true, site, canteens, feste });
+      }
+
+      if (path === "/api/rates" && request.method === "GET") {
+        const ratesData = await loadRatesPayload(db);
+        const { results: passes } = await db.prepare("SELECT * FROM meal_passes ORDER BY pass_type, meals_count, min_isee").all();
+        return jsonResponse({ ok: true, ...ratesData, meal_passes: passes || [] });
+      }
+
+      if (path === "/api/user/settings" && request.method === "GET") {
+        const tid = parseInt(url.searchParams.get("telegram_id") || "", 10);
+        if (!Number.isFinite(tid)) return jsonResponse({ ok: false, error: "invalid_telegram_id" }, 400);
+        const profile = await db
+          .prepare("SELECT telegram_id, username, first_name, lang, default_thread_id, is_active FROM user_profiles WHERE telegram_id = ?")
+          .bind(tid)
+          .first();
+        if (!profile) {
+          return jsonResponse({ ok: true, has_profile: false, lang: tid < 0 ? DEFAULT_LANG : null });
+        }
+        const prefs = await db
+          .prepare("SELECT preferred_site_id, preferred_canteen_id, isee_rate_id, notify_daily_menu, notify_meal_scope, notify_dish_alerts FROM user_preferences WHERE telegram_id = ?")
+          .bind(tid)
+          .first();
+        return jsonResponse({ ok: true, has_profile: true, ...profile, preferences: prefs || null });
+      }
+
+      if (path === "/api/user/settings" && request.method === "POST") {
+        if (!isAuthorized(request, env)) return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+        const body = await request.json();
+        const tid = parseInt(String(body.telegram_id ?? ""), 10);
+        if (!Number.isFinite(tid)) return jsonResponse({ ok: false, error: "invalid_telegram_id" }, 400);
+
+        const nowMs = Date.now();
+        const explicitLang = tid < 0 ? DEFAULT_LANG : normalizeLang(body.lang);
+        const detectedLang = tid < 0 ? DEFAULT_LANG : (normalizeLang(body.detected_lang) || DEFAULT_LANG);
+        const existing = await db.prepare("SELECT lang FROM user_profiles WHERE telegram_id = ?").bind(tid).first();
+
+        let finalLang;
+        if (!existing) {
+          finalLang = explicitLang || detectedLang || DEFAULT_LANG;
+          await db
+            .prepare(
+              "INSERT INTO user_profiles (telegram_id, username, first_name, lang, default_thread_id, is_active, created_at_ms, updated_at_ms) " +
+                "VALUES (?, ?, ?, ?, ?, 1, ?, ?)"
+            )
+            .bind(tid, body.username || null, body.first_name || null, finalLang, body.default_thread_id || null, nowMs, nowMs)
+            .run();
+        } else {
+          finalLang = explicitLang || existing.lang || detectedLang || DEFAULT_LANG;
+          await db
+            .prepare(
+              "UPDATE user_profiles SET username = COALESCE(?, username), first_name = COALESCE(?, first_name), " +
+                "lang = ?, default_thread_id = COALESCE(?, default_thread_id), is_active = 1, updated_at_ms = ? " +
+                "WHERE telegram_id = ?"
+            )
+            .bind(body.username || null, body.first_name || null, finalLang, body.default_thread_id || null, nowMs, tid)
+            .run();
+        }
+        return jsonResponse({ ok: true, telegram_id: tid, lang: finalLang });
+      }
+
+      if (path === "/api/admin/scrape" && request.method === "POST") {
+        if (!isAuthorized(request, env)) return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+        const site = url.searchParams.get("site") || null;
+        const result = await runMenuScrape(env, site);
+        return jsonResponse(result, result.ok ? 200 : 500);
+      }
+
+      if (path === "/api/admin/publish-ig" && request.method === "POST") {
+        if (!isAuthorized(request, env)) return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+        const dateParam = url.searchParams.get("date") || null;
+        const result = await publishInstagramFromPostsBranch(env, dateParam);
+        return jsonResponse(result, result.ok || result.skipped ? 200 : 500);
+      }
+
+      return jsonResponse({ ok: false, error: "not_found" }, 404);
+    } catch (e) {
+      console.error("Worker error:", e);
+      return jsonResponse({ ok: false, error: String(e.message || e) }, 500);
+    }
+  },
+
+  async scheduled(event, env, ctx) {
+    const { hour, dateIso } = getRomeNowParts(new Date());
+    if (hour === 0) {
+      ctx.waitUntil(runMenuScrape(env, null));
+    } else if (hour === 1) {
+      ctx.waitUntil(
+        triggerGithubWorkflow(env, "generate_images.yml", { date: dateIso }).catch((e) =>
+          console.error("Trigger generate_images fallito:", e)
+        )
+      );
+    } else if (hour === 9) {
+      ctx.waitUntil(
+        publishInstagramFromPostsBranch(env, null).catch((e) =>
+          console.error("Publish IG fallito:", e)
+        )
+      );
     }
   },
 };

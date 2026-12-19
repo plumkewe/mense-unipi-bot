@@ -1,0 +1,28 @@
+services:
+  - type: web
+    name: mense-unipi-bot
+    runtime: python
+    region: frankfurt
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    healthCheckPath: /
+    envVars:
+      - key: TELEGRAM_TOKEN
+        sync: false
+      - key: BOT_SECRET
+        sync: false
+      - key: CLOUDFLARE_WORKER_URL
+        value: https://mense-unipi-worker.unipi-lamappa.workers.dev
+      - key: ENABLE_WORKER_API
+        value: "1"
+      - key: SITE_ID
+        value: unipi
+      - key: BOT_USERNAME
+        value: cibounipibot
+      - key: BOT_RENDER_URL
+        sync: false
+      - key: ASSETS_BASE_URL
+        value: https://raw.githubusercontent.com/xunipibot/core
+      - key: PYTHON_VERSION
+        value: 3.11.9

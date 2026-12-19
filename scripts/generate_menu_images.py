@@ -4,12 +4,22 @@ import datetime as dt
 import json
 import random
 import colorsys
+import os
+import tempfile
+import urllib.request
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+SHARED_FONTS_LOCAL_DIR = REPO_ROOT.parent / "xunipibot" / "core" / "assets" / "fonts"
+SHARED_FONTS_BASE_URL = os.environ.get(
+    "SHARED_FONTS_BASE_URL",
+    "https://raw.githubusercontent.com/xunipibot/core/main/assets/fonts",
+).rstrip("/")
+SHARED_FONTS_CACHE_DIR = Path(tempfile.gettempdir()) / "xunipibot-fonts"
+
 DATA_DIR = REPO_ROOT / "data"
 MENU_PATH = DATA_DIR / "menu.json"
 CANTEENS_PATH = DATA_DIR / "canteens.json"
@@ -177,30 +187,34 @@ def _lighten_color(hex_color: str, factor: float = 0.95) -> str:
     return f"#{red:02X}{green:02X}{blue:02X}"
 
 
-def _load_font(size: int, bold: bool = False, weight: str = None) -> ImageFont.FreeTypeFont:
-    _fonts_dir = REPO_ROOT / "assets" / "fonts"
-    if weight:
-        font_path = _fonts_dir / f"Poppins-{weight}.ttf"
-    elif bold:
-        font_path = _fonts_dir / "Poppins-Bold.ttf"
-    else:
-        font_path = _fonts_dir / "Poppins-Regular.ttf"
-    return ImageFont.truetype(str(font_path), size)
+def _resolve_shared_font(filename: str) -> Path:
+    """Risolve un font condiviso: locale -> repo sibling xunipibot/core -> download cached."""
+    candidates = (
+        REPO_ROOT / "assets" / "fonts" / filename,
+        SHARED_FONTS_LOCAL_DIR / filename,
+        SHARED_FONTS_CACHE_DIR / filename,
+    )
+    for path in candidates:
+        if path.is_file():
+            return path
+    SHARED_FONTS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    target = SHARED_FONTS_CACHE_DIR / filename
+    url = f"{SHARED_FONTS_BASE_URL}/{filename}"
+    urllib.request.urlretrieve(url, target)
+    return target
 
 
 def _load_nunito(size: int, weight: int = 800) -> ImageFont.FreeTypeFont:
     """Load Nunito variable font at a specific weight (200-1000)."""
-    _fonts_dir = REPO_ROOT / "assets" / "fonts"
-    font_path = _fonts_dir / "Nunito-latin.ttf"
+    font_path = _resolve_shared_font("Nunito-latin.ttf")
     font = ImageFont.truetype(str(font_path), size)
     font.set_variation_by_axes([weight])
     return font
 
 
 def _load_fa_solid(size: int) -> ImageFont.FreeTypeFont:
-    """Load FontAwesome Solid font."""
-    _fonts_dir = REPO_ROOT / "assets" / "fonts" / "fa-webfonts"
-    font_path = _fonts_dir / "fa-solid-900.ttf"
+    """Load FontAwesome Solid font from shared xunipibot/core assets."""
+    font_path = _resolve_shared_font("fa-solid-900.ttf")
     return ImageFont.truetype(str(font_path), size)
 
 
@@ -592,7 +606,7 @@ def render_flow_menu_post(
     # Contorno di colore più chiaro dello sfondo anziché sempre bianco
     stroke_color = palette.get("stroke") or _lighten_color(c_bg, factor=0.65)
 
-    font_path = REPO_ROOT / "assets" / "fonts" / "Nunito-Black.ttf"
+    font_path = _resolve_shared_font("Nunito-Black.ttf")
 
     # Date & meal header (senza OGGI, giorno a sinistra e tipologia a destra senza puntino)
     date_str = _format_date_day_num(target_date).upper()

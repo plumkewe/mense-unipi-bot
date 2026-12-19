@@ -16,11 +16,11 @@ jobs:
     runs-on: ubuntu-latest
     env:
       TZ: "Europe/Rome"
+      WORKER_BOOTSTRAP_URL: "https://mense-unipi-worker.unipi-lamappa.workers.dev/api/bootstrap?site=unipi"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          # Fetch last commit so git diff works correttamente
           fetch-depth: 1
 
       - name: Set up Python
@@ -32,33 +32,55 @@ jobs:
       - name: Install dependencies
         run: pip install Pillow
 
-      - name: Genera immagini per oggi (Mensa Martiri)
+      - name: Scarica menu e mense aggiornati da Cloudflare D1
+        env:
+          BOT_SECRET: ${{ secrets.BOT_SECRET }}
         run: |
+          python - << 'EOF'
+          import json, os, urllib.request
+          url = os.environ["WORKER_BOOTSTRAP_URL"]
+          req = urllib.request.Request(url, headers={"X-Bot-Secret": os.environ["BOT_SECRET"]})
+          with urllib.request.urlopen(req, timeout=20) as resp:
+              data = json.loads(resp.read().decode("utf-8"))
+          if not data.get("ok"):
+              raise RuntimeError(f"Bootstrap Worker non valido: {data}")
+          if data.get("menu"):
+              with open("data/menu.json", "w", encoding="utf-8") as f:
+                  json.dump(data["menu"], f, ensure_ascii=False, indent=2)
+          if data.get("canteens"):
+              with open("data/canteens.json", "w", encoding="utf-8") as f:
+                  json.dump(data["canteens"], f, ensure_ascii=False, indent=2)
+          print(f"Scaricate {len(data.get('menu', {}))} date da {url}")
+          EOF
+
+      - name: Genera immagini per oggi (Mensa Martiri) in /tmp/posts-out
+        run: |
+          rm -rf /tmp/posts-out && mkdir -p /tmp/posts-out
           if [ -n "${{ github.event.inputs.date }}" ]; then
             python scripts/generate_menu_images.py \
               --date "${{ github.event.inputs.date }}" \
-              --canteen "Mensa Martiri"
+              --canteen "Mensa Martiri" \
+              --output-dir /tmp/posts-out
           else
             python scripts/generate_menu_images.py \
-              --canteen "Mensa Martiri"
+              --canteen "Mensa Martiri" \
+              --output-dir /tmp/posts-out
           fi
+          ls -lh /tmp/posts-out
 
-      - name: Controlla se ci sono immagini nuove
-        id: check_changes
+      - name: Push immagini sul branch orfano posts (zero commit su main)
         run: |
-          git add assets/posts/
-          if git diff --cached --quiet; then
-            echo "Nessuna immagine nuova."
-            echo "changes=false" >> $GITHUB_OUTPUT
-          else
-            echo "Nuove immagini rilevate."
-            echo "changes=true" >> $GITHUB_OUTPUT
+          if [ -z "$(find /tmp/posts-out -maxdepth 1 -name '*.jpg' -print -quit)" ]; then
+            echo "Nessun JPG generato, skip push su branch posts."
+            exit 0
           fi
-
-      - name: Commit e push immagini
-        if: steps.check_changes.outputs.changes == 'true'
-        run: |
-          git config --global user.name "GitHub Action Bot"
-          git config --global user.email "actions@github.com"
-          git commit -m "chore: genera immagini menu $(date '+%Y-%m-%d') [auto]"
-          git push
+          rm -rf /tmp/posts-repo && mkdir -p /tmp/posts-repo
+          cp /tmp/posts-out/*.jpg /tmp/posts-repo/
+          cd /tmp/posts-repo
+          git init -b posts
+          git config user.name "GitHub Action Bot"
+          git config user.email "actions@github.com"
+          git add *.jpg
+          git commit -m "chore: post menu $(date '+%Y-%m-%d')"
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git push --force origin posts

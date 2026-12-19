@@ -1,2056 +1,1355 @@
-import os
-import json
-import logging
-import pytz
 import asyncio
-import requests
 import hashlib
-
-BASE_DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data')
-DATA_DIR = os.getenv('DATA_DIR', BASE_DATA_DIR)
-ASSETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'assets')
-_asset_cache = {}
-
-def get_asset_url(rel_path: str) -> str:
-    """Restituisce l'URL GitHub Raw con cache-busting automatico calcolato dall'hash MD5 del file locale."""
-    fpath = os.path.join(ASSETS_DIR, rel_path)
-    if os.path.isfile(fpath):
-        mtime = os.path.getmtime(fpath)
-        cached = _asset_cache.get(rel_path)
-        if cached and cached[0] == mtime:
-            return cached[1]
-        try:
-            with open(fpath, "rb") as f:
-                h = hashlib.md5(f.read()).hexdigest()[:10]
-        except Exception:
-            h = str(int(mtime))
-        url = f"https://raw.githubusercontent.com/plumkewe/mense-unipi-bot/main/assets/{rel_path}?v={h}"
-        _asset_cache[rel_path] = (mtime, url)
-        return url
-    return f"https://raw.githubusercontent.com/plumkewe/mense-unipi-bot/main/assets/{rel_path}"
-
-# --- FIX per APScheduler < 3.10 su Python recenti ---
-# APScheduler 3.6.3 (usato da python-telegram-bot su certi setup) crasha
-# se riceve una timezone tipo ZoneInfo (nuovo standard) invece di pytz.
-# Monkeypatchiamo la funzione di utility per accettare fallback.
-try:
-    import apscheduler.util
-    original_astimezone = apscheduler.util.astimezone
-    def safe_astimezone(timezone):
-        if timezone is None:
-            return None
-        try:
-            return original_astimezone(timezone)
-        except TypeError:
-            # Se è un oggetto ZoneInfo o simile che APScheduler non digerisce,
-            # cerchiamo di convertirlo in pytz o usiamo UTC come fallback.
-            if hasattr(timezone, 'key'): # ZoneInfo
-                return pytz.timezone(timezone.key)
-            return pytz.utc
-    apscheduler.util.astimezone = safe_astimezone
-except ImportError:
-    pass
-# ----------------------------------------------------
-
-from datetime import datetime, timedelta, time
+import logging
+import os
 import re
+import sys
+import threading
+import time
+from datetime import datetime, time as dt_time, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote, urlparse
 from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+import httpx
 from telegram import (
-    InlineKeyboardButton, InlineKeyboardMarkup, Update, InlineQueryResultArticle,
-    InlineQueryResultsButton, ReplyKeyboardMarkup, KeyboardButton,
-    BotCommand, BotCommandScopeAllPrivateChats, BotCommandScopeAllGroupChats
+    BotCommand,
+    BotCommandScopeAllGroupChats,
+    BotCommandScopeAllPrivateChats,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InlineQueryResultArticle,
+    InlineQueryResultsButton,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    Update,
 )
 from telegram.constants import ParseMode
-from telegram.error import BadRequest
-from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes, InlineQueryHandler, MessageHandler, filters
+from telegram.error import Conflict, NetworkError, TimedOut
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    InlineQueryHandler,
+    MessageHandler,
+    filters,
+)
 
-# Configurazione del logging
+from i18n import (
+    DEFAULT_LANG,
+    SUPPORTED_LANGS,
+    format_date_label,
+    format_price,
+    format_weekday_month,
+    format_weekday_name,
+    get_language_label,
+    localize_canteen_service,
+    localize_course_name,
+    localize_meal_combo_label,
+    localize_meal_type,
+    localize_rate_label,
+    resolve_lang,
+    smart_title,
+    t,
+)
+
+# Configurazione Logging
 logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
 )
 logger = logging.getLogger(__name__)
 
-# Carica il file menu.json
-def load_menu():
+# ==============================================================================
+# 1. CONFIGURAZIONE CENTRALIZZATA (env vars / Render Secrets)
+# ==============================================================================
+
+TELEGRAM_TOKEN = (
+    os.environ.get("TELEGRAM_TOKEN")
+    or os.environ.get("BOT_TOKEN")
+    or ""
+).strip()
+
+BOT_SECRET = os.environ.get("BOT_SECRET", "").strip()
+
+BOT_DISPLAY_NAME = os.environ.get("BOT_DISPLAY_NAME", "CIBOUNIPI BOT").strip()
+BOT_SERVICE_NAME = os.environ.get("BOT_SERVICE_NAME", "cibounipibot").strip()
+BOT_USERNAME = os.environ.get("BOT_USERNAME", "cibounipibot").lstrip("@").strip()
+WELCOME_STICKER_ID = os.environ.get(
+    "WELCOME_STICKER_ID",
+    "CAACAgQAAxkBAAIpKGqiv6MPsEBXcmawt0aBHsU3PrmSAAJwHwACOxwRUYGOMtqXij1vPQQ",
+).strip()
+
+# --- Render / Keep-Alive & Healthcheck ---
+BOT_RENDER_URL = os.environ.get("BOT_RENDER_URL", "").strip()
+KEEPALIVE_INTERVAL_SECONDS = int(os.environ.get("KEEPALIVE_INTERVAL_SECONDS", "600"))
+USE_WEBHOOK = os.environ.get("USE_WEBHOOK", "0").strip().lower() in ("1", "true", "yes")
+
+# --- Cloudflare Worker (backend D1 multi-sito: unipi / unifi) ---
+SITE_ID = os.environ.get("SITE_ID", "unipi").strip().lower()
+CLOUDFLARE_WORKER_URL = os.environ.get("CLOUDFLARE_WORKER_URL", "").rstrip("/")
+ENABLE_WORKER_API = bool(CLOUDFLARE_WORKER_URL) and os.environ.get("ENABLE_WORKER_API", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+)
+
+# --- Link & Canali ---
+INSTAGRAM_HANDLE = os.environ.get("INSTAGRAM_HANDLE", "cibounipibot").lstrip("@").strip()
+INSTAGRAM_URL = os.environ.get("INSTAGRAM_URL", f"https://instagram.com/{INSTAGRAM_HANDLE}").strip()
+GITHUB_REPO_URL = os.environ.get("GITHUB_REPO_URL", "https://github.com/plumkewe/mense-unipi-bot").strip()
+SUPPORT_TELEGRAM_URL = os.environ.get("SUPPORT_TELEGRAM_URL", "https://t.me/doveunipi").strip()
+UPDATES_CHANNEL_URL = os.environ.get("UPDATES_CHANNEL_URL", "https://t.me/mensedsu").strip()
+DSU_WEBSITE_URL = os.environ.get("DSU_WEBSITE_URL", "https://www.dsu.toscana.it").strip()
+DSU_RATES_URL = os.environ.get(
+    "DSU_RATES_URL",
+    "https://www.dsu.toscana.it/-/tariffa-agevolata-su-base-isee",
+).strip()
+DSU_STUDENT_DESK_URL = os.environ.get("DSU_STUDENT_DESK_URL", "https://sportellostudente.dsu.toscana.it/").strip()
+DSU_INSTAGRAM_URL = os.environ.get("DSU_INSTAGRAM_URL", "https://www.instagram.com/dsutoscana/").strip()
+DSU_FACEBOOK_URL = os.environ.get("DSU_FACEBOOK_URL", "https://www.facebook.com/dsutoscana").strip()
+DSU_WHATSAPP_URL = os.environ.get(
+    "DSU_WHATSAPP_URL",
+    "https://www.whatsapp.com/channel/0029Vb5mhtEKrWQsuxlBw73k",
+).strip()
+DSU_TELEGRAM_URL = os.environ.get("DSU_TELEGRAM_URL", "https://t.me/DSUToscana").strip()
+
+# --- Asset Condivisi (xunipibot/core) ---
+INLINE_THUMBNAIL_SIZE = int(os.environ.get("INLINE_THUMBNAIL_SIZE", "48"))
+ASSETS_BASE_URL = os.environ.get(
+    "ASSETS_BASE_URL",
+    "https://raw.githubusercontent.com/xunipibot/core",
+).rstrip("/")
+ASSETS_REF = os.environ.get("ASSETS_REF", "main").strip()
+ASSETS_ICONS_VERSION = os.environ.get("ASSETS_ICONS_VERSION", "20261219_v1").strip()
+ASSETS_NUMBERS_VERSION = os.environ.get("ASSETS_NUMBERS_VERSION", "20261219_v1").strip()
+
+# --- HTTP Client & Cache Limits (Render 512MB RAM) ---
+HTTP_TIMEOUT_SECONDS = float(os.environ.get("HTTP_TIMEOUT_SECONDS", "6.0"))
+HTTP_CONNECT_TIMEOUT_SECONDS = float(os.environ.get("HTTP_CONNECT_TIMEOUT_SECONDS", "3.0"))
+HTTP_MAX_CONNECTIONS = int(os.environ.get("HTTP_MAX_CONNECTIONS", "30"))
+HTTP_MAX_KEEPALIVE = int(os.environ.get("HTTP_MAX_KEEPALIVE", "15"))
+DATA_CACHE_TTL_SECONDS = int(os.environ.get("DATA_CACHE_TTL_SECONDS", "86400"))
+DAILY_REFRESH_HOUR = int(os.environ.get("DAILY_REFRESH_HOUR", "0"))
+DAILY_REFRESH_MINUTE = int(os.environ.get("DAILY_REFRESH_MINUTE", "0"))
+UI_CACHE_MAX_SIZE = int(os.environ.get("UI_CACHE_MAX_SIZE", "300"))
+USER_CACHE_MAX_SIZE = int(os.environ.get("USER_CACHE_MAX_SIZE", "800"))
+
+ROME_TZ = ZoneInfo("Europe/Rome")
+DINNER_SWITCH_TIME = dt_time(15, 0)
+
+
+# ==============================================================================
+# 2. INFRASTRUTTURA RUNTIME: HEALTHCHECK HTTP, KEEP-ALIVE & HTTP CLIENT
+# ==============================================================================
+
+_KEEPALIVE_FIRST_DELAY_SECONDS = 30
+_KEEPALIVE_TIMEOUT = httpx.Timeout(15.0, connect=5.0)
+_KEEPALIVE_RETRY_DELAYS = (0, 2, 5)
+_LOCALHOST_HOSTS = frozenset({"localhost", "127.0.0.1", "0.0.0.0", "::1"})
+
+_BOT_POLLING_ACTIVE = False
+_LAST_KEEPALIVE_STATUS: Optional[int] = None
+_healthcheck_server: Optional[ThreadingHTTPServer] = None
+_keepalive_task: Optional[asyncio.Task] = None
+_http_client: Optional[httpx.AsyncClient] = None
+
+
+class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+class RenderHealthCheckHandler(BaseHTTPRequestHandler):
+    """Healthcheck HTTP minimale per port binding e monitoraggio su Render."""
+
+    def _write_health_response(self, head_only: bool = False) -> None:
+        status_code = 200 if _BOT_POLLING_ACTIVE else 503
+        body = (
+            f"OK: {BOT_SERVICE_NAME} is running (keepalive_status={_LAST_KEEPALIVE_STATUS})\n"
+            if _BOT_POLLING_ACTIVE
+            else f"ERROR: {BOT_SERVICE_NAME} polling not active\n"
+        ).encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        self._write_health_response(head_only=False)
+
+    def do_HEAD(self) -> None:
+        self._write_health_response(head_only=True)
+
+    def log_message(self, format: str, *args: Any) -> None:
+        pass
+
+
+def start_healthcheck_server() -> None:
+    """Avvia il server HTTP di healthcheck in background quando $PORT è impostata."""
+    global _healthcheck_server
+    if _healthcheck_server is not None:
+        return
+    port_env = (os.environ.get("PORT") or "").strip()
+    if not port_env:
+        return
     try:
-        with open(os.path.join(DATA_DIR, "menu.json"), "r", encoding="utf-8") as f:
-            return json.load(f)
-    except FileNotFoundError:
-        logger.error("Errore: menu.json non trovato!")
-        return {}
+        port = int(port_env)
+        _healthcheck_server = _ReusableThreadingHTTPServer(("0.0.0.0", port), RenderHealthCheckHandler)
+        threading.Thread(
+            target=_healthcheck_server.serve_forever,
+            name="healthcheck-http",
+            daemon=True,
+        ).start()
+        logger.info(f"Healthcheck HTTP attivo su 0.0.0.0:{port}")
+    except Exception as e:
+        logger.warning(f"Impossibile avviare healthcheck HTTP su porta {port_env}: {e}")
 
-MENU = load_menu()
 
-# Carica il file canteens.json
-def load_canteens():
+def stop_healthcheck_server() -> None:
+    """Chiude in modo pulito il server HTTP di healthcheck."""
+    global _healthcheck_server
+    srv = _healthcheck_server
+    _healthcheck_server = None
+    if srv is None:
+        return
     try:
-        with open(os.path.join(DATA_DIR, "canteens.json"), "r", encoding="utf-8") as f:
-            data = json.load(f)
-            # Mappa id -> nome per filtro e nome -> id visualizzazione se serve
-            return {c["id"]: c["name"] for c in data}
-    except FileNotFoundError:
-        logger.error("Errore: canteens.json non trovato!")
-        return {}
+        srv.shutdown()
+        srv.server_close()
+    except Exception:
+        pass
 
-def load_canteens_full():
-    try:
-        with open(os.path.join(DATA_DIR, "canteens.json"), "r", encoding="utf-8") as f:
-            return json.load(f)
-    except FileNotFoundError:
-        logger.error("Errore: canteens.json non trovato!")
-        return []
 
-CANTEENS = load_canteens()
-CANTEENS_FULL = load_canteens_full()
+def resolve_keepalive_url() -> Optional[str]:
+    """Risolve l'URL pubblico esterno per il keep-alive (rifiuta localhost/loopback)."""
+    raw = (
+        os.environ.get("RENDER_EXTERNAL_URL")
+        or os.environ.get("BOT_RENDER_URL")
+        or os.environ.get("PING_URL")
+        or os.environ.get("RENDER_EXTERNAL_HOSTNAME")
+        or BOT_RENDER_URL
+        or ""
+    ).strip()
+    if not raw:
+        return None
+    if not raw.startswith(("http://", "https://")):
+        raw = f"https://{raw}"
+    host = (urlparse(raw).hostname or "").lower()
+    if not host or host in _LOCALHOST_HOSTS:
+        return None
+    return f"{raw.rstrip('/')}/"
 
-def load_feste():
-    for d in [DATA_DIR, BASE_DATA_DIR]:
-        path = os.path.join(d, "feste.json")
-        if os.path.exists(path):
+
+async def ping_keepalive_once(url: Optional[str] = None) -> bool:
+    """Esegue un ping HTTP GET verso l'URL pubblico con retry/backoff (zero fallback localhost)."""
+    global _LAST_KEEPALIVE_STATUS
+
+    target_url = url or resolve_keepalive_url()
+    if not target_url:
+        return False
+
+    headers = {"User-Agent": f"{BOT_SERVICE_NAME}-keepalive/1.0"}
+    last_err: Optional[str] = None
+    attempts_done = 0
+    total_attempts = len(_KEEPALIVE_RETRY_DELAYS)
+
+    async with httpx.AsyncClient(
+        timeout=_KEEPALIVE_TIMEOUT,
+        follow_redirects=True,
+        headers=headers,
+    ) as client:
+        for attempts_done, delay in enumerate(_KEEPALIVE_RETRY_DELAYS, start=1):
+            if delay:
+                await asyncio.sleep(delay)
             try:
-                with open(path, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception:
-                pass
-    return {}
+                resp = await client.get(target_url)
+                _LAST_KEEPALIVE_STATUS = resp.status_code
+                if 200 <= resp.status_code < 400:
+                    logger.info(f"Keep-alive OK ({target_url}): HTTP {resp.status_code}")
+                    return True
+                last_err = f"HTTP {resp.status_code}"
+                if resp.status_code < 500 and resp.status_code != 429:
+                    break
+                logger.warning(f"Keep-alive {last_err} ({target_url}, tentativo {attempts_done}/{total_attempts})")
+            except httpx.HTTPError as e:
+                last_err = str(e)
+                logger.warning(f"Keep-alive errore ({target_url}, tentativo {attempts_done}/{total_attempts}): {e}")
 
-FESTE = load_feste()
+    logger.error(f"Keep-alive fallito ({target_url}, tentativi={attempts_done}): {last_err}")
+    return False
 
-def get_holiday_status(canteen_id, date_obj):
-    canteen_feste = FESTE.get(canteen_id, [])
-    for f_period in canteen_feste:
+
+async def _keepalive_loop(url: str, interval_seconds: int = KEEPALIVE_INTERVAL_SECONDS) -> None:
+    """Loop asincrono a cadenza fissa per prevenire lo sleep su Render."""
+    await asyncio.sleep(_KEEPALIVE_FIRST_DELAY_SECONDS)
+    while _BOT_POLLING_ACTIVE:
+        started_at = time.monotonic()
+        try:
+            await ping_keepalive_once(url)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"Errore imprevisto nel keep-alive loop: {e}")
+        elapsed = time.monotonic() - started_at
+        await asyncio.sleep(max(1.0, interval_seconds - elapsed))
+
+
+def start_keepalive_task() -> Optional[asyncio.Task]:
+    """Avvia il task di keep-alive solo se è configurato un URL pubblico valido."""
+    global _keepalive_task
+    if _keepalive_task and not _keepalive_task.done():
+        return _keepalive_task
+    url = resolve_keepalive_url()
+    if not url:
+        if os.environ.get("PORT"):
+            logger.warning(
+                "Keep-alive disabilitato: nessun URL pubblico valido configurato "
+                "(RENDER_EXTERNAL_URL / BOT_RENDER_URL / PING_URL)."
+            )
+        return None
+    _keepalive_task = asyncio.create_task(_keepalive_loop(url), name="render-keepalive")
+    logger.info(f"Keep-alive attivo verso {url} ogni {KEEPALIVE_INTERVAL_SECONDS}s.")
+    return _keepalive_task
+
+
+async def stop_keepalive_task() -> None:
+    """Cancella in modo pulito il task di keep-alive allo spegnimento."""
+    global _keepalive_task
+    task = _keepalive_task
+    _keepalive_task = None
+    if task and not task.done():
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+
+def get_http_client() -> httpx.AsyncClient:
+    """Restituisce il client httpx.AsyncClient singleton con connection pooling."""
+    global _http_client
+    if _http_client is None or _http_client.is_closed:
+        _http_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(HTTP_TIMEOUT_SECONDS, connect=HTTP_CONNECT_TIMEOUT_SECONDS),
+            limits=httpx.Limits(max_connections=HTTP_MAX_CONNECTIONS, max_keepalive_connections=HTTP_MAX_KEEPALIVE),
+        )
+    return _http_client
+
+
+def get_worker_headers() -> Dict[str, str]:
+    """Genera gli header di autenticazione riservati al bot Telegram per il Cloudflare Worker."""
+    secret = (BOT_SECRET or "").strip()
+    headers = {"Content-Type": "application/json"}
+    if secret:
+        headers["Authorization"] = f"Bearer {secret}"
+        headers["X-Bot-Secret"] = secret
+    return headers
+
+
+def build_asset_url(rel_path: str, ref: Optional[str] = None, version: Optional[str] = None) -> str:
+    """Costruisce l'URL pubblico di un asset condiviso a partire da xunipibot/core."""
+    clean_rel = rel_path.lstrip("/")
+    chosen_ref = (ref or ASSETS_REF).strip("/")
+    url = f"{ASSETS_BASE_URL}/{chosen_ref}/{clean_rel}"
+    if version:
+        url = f"{url}?v={version}"
+    return url
+
+
+def get_number_badge_url(days_diff: int) -> str:
+    """Restituisce l'URL del badge numerico condiviso (0..100) da xunipibot/core."""
+    clamped = max(0, min(100, int(days_diff)))
+    return build_asset_url(f"assets/numbers/{clamped}.png", version=ASSETS_NUMBERS_VERSION)
+
+
+ICONS: Dict[str, str] = {
+    "tutte": build_asset_url("assets/icons/tutte.png", version=ASSETS_ICONS_VERSION),
+    "mensa": build_asset_url("assets/icons/mensa.png", version=ASSETS_ICONS_VERSION),
+    "info": build_asset_url("assets/icons/info.png", version=ASSETS_ICONS_VERSION),
+    "instagram": build_asset_url("assets/icons/instagram.png", version=ASSETS_ICONS_VERSION),
+    "github": build_asset_url("assets/icons/github.png", version=ASSETS_ICONS_VERSION),
+    "table": build_asset_url("assets/icons/table.png", version=ASSETS_ICONS_VERSION),
+    "money": build_asset_url("assets/icons/money.png", version=ASSETS_ICONS_VERSION),
+    "link": build_asset_url("assets/icons/link.png", version=ASSETS_ICONS_VERSION),
+}
+
+
+def _prune_cache(cache_dict: dict, max_size: int) -> None:
+    """Limita la dimensione di una cache in RAM eliminando gli elementi più vecchi."""
+    if len(cache_dict) < max_size:
+        return
+    overflow = len(cache_dict) - max_size + 1
+    for key in list(cache_dict.keys())[:overflow]:
+        cache_dict.pop(key, None)
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    """Tronca una stringa senza superare il limite in byte UTF-8 (sicuro per callback_data <= 64B)."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+_MD_V1_ESCAPE_RE = re.compile(r"([_*`\[\]])")
+
+
+def _escape_md(text: str) -> str:
+    """Escape minimale dei metacaratteri Markdown v1 per rendere sicuri i fallback testuali."""
+    return _MD_V1_ESCAPE_RE.sub(r"\\\1", str(text))
+
+
+def _parse_slot_hour(slot: Any) -> Optional[int]:
+    """Estrae l'ora iniziale da una fascia oraria 'HH:MM-HH:MM' senza sollevare eccezioni."""
+    if not isinstance(slot, str) or ":" not in slot:
+        return None
+    try:
+        return int(slot.split(":", 1)[0].strip())
+    except ValueError:
+        return None
+
+
+# ==============================================================================
+# 3. DATA & API CLIENT (CLOUDFLARE WORKER / D1)
+# ==============================================================================
+
+_USER_LANG: Dict[int, str] = {}
+_USER_LANG_MISS_TS: Dict[int, float] = {}
+_USER_LANG_MISS_TTL_SECONDS = int(os.environ.get("USER_LANG_MISS_TTL_SECONDS", "300"))
+_DISH_DETAILS_CACHE: Dict[Tuple[str, str], Tuple[float, Optional[Dict[str, Any]]]] = {}
+_DISH_TOKEN_MAP: Dict[str, str] = {}
+_DISH_ID_TO_NAME: Dict[str, str] = {}
+_DISH_CACHE_TTL_SECONDS = int(os.environ.get("DISH_CACHE_TTL_SECONDS", "86400"))
+_DISH_CACHE_MAX_SIZE = int(os.environ.get("DISH_CACHE_MAX_SIZE", "400"))
+_DISH_TOKEN_MAX_SIZE = int(os.environ.get("DISH_TOKEN_MAX_SIZE", "600"))
+_DATA_RETRY_COOLDOWN_SECONDS = int(os.environ.get("DATA_RETRY_COOLDOWN_SECONDS", "30"))
+_LAST_DATA_REFRESH_TS: float = 0.0
+_LAST_DATA_REFRESH_DATE: Optional[str] = None
+_LAST_DATA_ATTEMPT_TS: float = 0.0
+_LAST_DATA_ETAG: Optional[str] = None
+_DATA_VERSION: str = "0"
+_UI_CACHE: Dict[Tuple[Any, ...], Tuple[list, str, Optional[InlineKeyboardMarkup]]] = {}
+_data_refresh_task: Optional[asyncio.Task] = None
+
+
+def invalidate_data_caches() -> None:
+    """Invalida tutte le cache condivise (UI renderizzata e dettagli piatti) quando cambiano i dati."""
+    _UI_CACHE.clear()
+    _DISH_DETAILS_CACHE.clear()
+
+
+def _ui_cache_get(key: Tuple[Any, ...]) -> Optional[Tuple[list, str, Optional[InlineKeyboardMarkup]]]:
+    return _UI_CACHE.get(key)
+
+
+def _ui_cache_set(
+    key: Tuple[Any, ...],
+    value: Tuple[list, str, Optional[InlineKeyboardMarkup]],
+) -> Tuple[list, str, Optional[InlineKeyboardMarkup]]:
+    _prune_cache(_UI_CACHE, UI_CACHE_MAX_SIZE)
+    _UI_CACHE[key] = value
+    return value
+
+MENU: Dict[str, Any] = {}
+CANTEENS_FULL: List[Dict[str, Any]] = []
+CANTEENS: Dict[str, str] = {}
+FESTE: Dict[str, Any] = {}
+RATES: List[Dict[str, Any]] = []
+
+
+def _index_menu_dish_ids(menu_data: Dict[str, Any]) -> None:
+    """Indicizza la mappa dsu_piatto_id -> nome piatto per callback compatti e affidabili."""
+    _DISH_ID_TO_NAME.clear()
+    for day_menu in menu_data.values():
+        if not isinstance(day_menu, dict):
+            continue
+        for meal in ("Pranzo", "Cena"):
+            meal_data = day_menu.get(meal)
+            if not isinstance(meal_data, dict):
+                continue
+            for dishes in meal_data.values():
+                if not isinstance(dishes, list):
+                    continue
+                for d in dishes:
+                    if not isinstance(d, dict):
+                        continue
+                    d_name = str(d.get("name") or "").strip().upper()
+                    dsu_id = d.get("dsu_piatto_id")
+                    if dsu_id is not None and d_name:
+                        _DISH_ID_TO_NAME[str(dsu_id)] = d_name
+
+
+def _make_dish_refresh_callback(
+    dish_name: str,
+    dish_details: Optional[Dict[str, Any]] = None,
+    dish_id: Optional[Any] = None,
+) -> str:
+    """Costruisce un callback_data <= 64 byte per aggiornare la scheda piatto senza troncamenti."""
+    resolved_id = dish_id
+    if resolved_id is None and isinstance(dish_details, dict):
+        resolved_id = dish_details.get("dsu_piatto_id")
+    if resolved_id is not None:
+        id_str = str(resolved_id).strip()
+        if id_str and id_str.isdigit():
+            _prune_cache(_DISH_ID_TO_NAME, _DISH_TOKEN_MAX_SIZE)
+            _DISH_ID_TO_NAME[id_str] = dish_name.strip().upper()
+            return f"upd_id|{id_str}"
+
+    clean_name = dish_name.strip().upper().replace("|", " ")
+    candidate = f"upd|{clean_name}"
+    if len(candidate.encode("utf-8")) <= 64:
+        return candidate
+
+    token = hashlib.sha1(clean_name.encode("utf-8")).hexdigest()[:12]
+    _prune_cache(_DISH_TOKEN_MAP, _DISH_TOKEN_MAX_SIZE)
+    _DISH_TOKEN_MAP[token] = dish_name.strip().upper()
+    return f"upd_t|{token}"
+
+
+def seconds_until_next_refresh(
+    now_dt: Optional[datetime] = None,
+    refresh_hour: int = DAILY_REFRESH_HOUR,
+    refresh_minute: int = DAILY_REFRESH_MINUTE,
+) -> float:
+    """Calcola i secondi reali (sicuro con cambio ora legale/solare) fino al prossimo refresh giornaliero Europe/Rome."""
+    if now_dt is None:
+        ref = now_rome()
+    elif now_dt.tzinfo is None:
+        ref = now_dt.replace(tzinfo=ROME_TZ)
+    else:
+        ref = now_dt.astimezone(ROME_TZ)
+
+    next_run = datetime.combine(ref.date(), dt_time(refresh_hour, refresh_minute), tzinfo=ROME_TZ)
+    if next_run.timestamp() <= ref.timestamp():
+        next_run = datetime.combine(ref.date() + timedelta(days=1), dt_time(refresh_hour, refresh_minute), tzinfo=ROME_TZ)
+    return max(1.0, next_run.timestamp() - ref.timestamp())
+
+
+async def refresh_data_from_worker(force: bool = False, bypass_ttl: bool = False) -> bool:
+    """Aggiorna menu/mense/feste/tariffe dal Cloudflare Worker (/api/bootstrap)."""
+    global MENU, CANTEENS_FULL, CANTEENS, FESTE, RATES
+    global _LAST_DATA_REFRESH_TS, _LAST_DATA_REFRESH_DATE, _LAST_DATA_ATTEMPT_TS, _LAST_DATA_ETAG, _DATA_VERSION
+
+    if not ENABLE_WORKER_API:
+        return False
+
+    now_mono = time.monotonic()
+    today_iso = now_rome().date().isoformat()
+    if not force:
+        if not bypass_ttl and _LAST_DATA_REFRESH_DATE == today_iso and _LAST_DATA_REFRESH_TS and (
+            now_mono - _LAST_DATA_REFRESH_TS
+        ) < DATA_CACHE_TTL_SECONDS:
+            return False
+        if _LAST_DATA_ATTEMPT_TS and (now_mono - _LAST_DATA_ATTEMPT_TS) < _DATA_RETRY_COOLDOWN_SECONDS:
+            return False
+
+    _LAST_DATA_ATTEMPT_TS = now_mono
+    headers = get_worker_headers()
+    if _LAST_DATA_ETAG and not force:
+        headers["If-None-Match"] = _LAST_DATA_ETAG
+
+    try:
+        client = get_http_client()
+        resp = await client.get(
+            f"{CLOUDFLARE_WORKER_URL}/api/bootstrap",
+            params={"site": SITE_ID},
+            headers=headers,
+        )
+        if resp.status_code == 304:
+            _LAST_DATA_REFRESH_TS = now_mono
+            _LAST_DATA_REFRESH_DATE = today_iso
+            return False
+        if resp.status_code != 200:
+            logger.warning(f"Bootstrap Worker HTTP {resp.status_code}")
+            return False
+        payload = resp.json()
+        if not payload.get("ok"):
+            logger.warning("Bootstrap Worker ha risposto con ok=false")
+            return False
+
+        etag = resp.headers.get("etag")
+        new_version = str(payload.get("version") or etag or _DATA_VERSION)
+        version_changed = (new_version != _DATA_VERSION) or (not CANTEENS_FULL)
+
+        if isinstance(payload.get("menu"), dict):
+            MENU = payload["menu"]
+            _index_menu_dish_ids(MENU)
+        if isinstance(payload.get("canteens"), list):
+            CANTEENS_FULL = payload["canteens"]
+            CANTEENS = {c["id"]: c["name"] for c in CANTEENS_FULL if isinstance(c, dict) and c.get("id")}
+        if isinstance(payload.get("feste"), dict):
+            FESTE = payload["feste"]
+        if isinstance(payload.get("rates"), list):
+            RATES = payload["rates"]
+        if etag:
+            _LAST_DATA_ETAG = etag
+        _LAST_DATA_REFRESH_TS = now_mono
+        _LAST_DATA_REFRESH_DATE = today_iso
+        if version_changed:
+            _DATA_VERSION = new_version
+            invalidate_data_caches()
+            logger.info(f"Dati mense aggiornati da Cloudflare Worker (versione={_DATA_VERSION}), cache invalidate.")
+        else:
+            logger.info(f"Dati mense già alla versione {_DATA_VERSION}, cache mantenute.")
+        return True
+    except Exception as e:
+        logger.warning(f"Fetch /api/bootstrap fallito, mantengo cache in memoria: {e}")
+        return False
+
+
+async def ensure_data_fresh() -> None:
+    """Garantisce che i dati siano caricati e sincronizzati al cambio giorno (00:00 Europe/Rome)."""
+    if not ENABLE_WORKER_API:
+        return
+    today_iso = now_rome().date().isoformat()
+    is_empty = not CANTEENS_FULL
+    is_new_day = _LAST_DATA_REFRESH_DATE != today_iso
+    if is_empty or is_new_day:
+        await refresh_data_from_worker(force=False, bypass_ttl=is_new_day)
+
+
+async def _data_refresh_loop() -> None:
+    """Loop asincrono sincronizzato alle 00:00 (Europe/Rome) per controllare nuovi dati via ETag."""
+    while _BOT_POLLING_ACTIVE:
+        wait_seconds = seconds_until_next_refresh()
+        logger.info(
+            f"Prossimo refresh dati giornaliero programmato alle "
+            f"{DAILY_REFRESH_HOUR:02d}:{DAILY_REFRESH_MINUTE:02d} Europe/Rome (tra {int(wait_seconds)}s)."
+        )
+        await asyncio.sleep(wait_seconds)
+        if not _BOT_POLLING_ACTIVE:
+            break
+        try:
+            await refresh_data_from_worker(force=False, bypass_ttl=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"Errore imprevisto nel data refresh loop: {e}")
+
+
+def start_data_refresh_task() -> Optional[asyncio.Task]:
+    """Avvia il task periodico di sincronizzazione dati dal Worker."""
+    global _data_refresh_task
+    if not ENABLE_WORKER_API:
+        return None
+    if _data_refresh_task and not _data_refresh_task.done():
+        return _data_refresh_task
+    _data_refresh_task = asyncio.create_task(_data_refresh_loop(), name="worker-data-refresh")
+    return _data_refresh_task
+
+
+async def stop_data_refresh_task() -> None:
+    """Cancella in modo pulito il task periodico di refresh dati."""
+    global _data_refresh_task
+    task = _data_refresh_task
+    _data_refresh_task = None
+    if task and not task.done():
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+
+async def fetch_dish_details_from_worker(
+    dish_name_or_id: str,
+    lang: str = DEFAULT_LANG,
+    timeout: float = 2.0,
+) -> Optional[Dict[str, Any]]:
+    """Recupera ingredienti e flag allergeni dal Worker (/api/dish/:id) con cache RAM limitata."""
+    if not ENABLE_WORKER_API:
+        return None
+    key_raw = str(dish_name_or_id or "").strip()
+    if not key_raw:
+        return None
+    lang_norm = resolve_lang(lang)
+    cache_key = (key_raw.upper(), lang_norm)
+    now_mono = time.monotonic()
+    cached = _DISH_DETAILS_CACHE.get(cache_key)
+    if cached and (now_mono - cached[0]) < _DISH_CACHE_TTL_SECONDS:
+        return cached[1]
+
+    try:
+        client = get_http_client()
+        resp = await client.get(
+            f"{CLOUDFLARE_WORKER_URL}/api/dish/{quote(key_raw, safe='')}",
+            params={"lang": lang_norm},
+            headers=get_worker_headers(),
+            timeout=timeout,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            dish_obj = data.get("dish") if data.get("ok") else None
+            _prune_cache(_DISH_DETAILS_CACHE, _DISH_CACHE_MAX_SIZE)
+            _DISH_DETAILS_CACHE[cache_key] = (now_mono, dish_obj)
+            return dish_obj
+        if resp.status_code == 404:
+            _prune_cache(_DISH_DETAILS_CACHE, _DISH_CACHE_MAX_SIZE)
+            _DISH_DETAILS_CACHE[cache_key] = (now_mono, None)
+    except Exception as e:
+        logger.debug(f"Fetch /api/dish/{key_raw} fallito: {e}")
+    return None
+
+
+async def get_user_lang(
+    telegram_id: int,
+    telegram_lang_code: Optional[str] = None,
+) -> str:
+    """Risolve la lingua utente (gruppi sempre in italiano) da cache o Cloudflare D1."""
+    if telegram_id < 0:
+        return DEFAULT_LANG
+    if telegram_id in _USER_LANG:
+        return _USER_LANG[telegram_id]
+    fallback = resolve_lang(None, telegram_lang_code)
+    now_mono = time.monotonic()
+    miss_ts = _USER_LANG_MISS_TS.get(telegram_id)
+    if miss_ts and (now_mono - miss_ts) < _USER_LANG_MISS_TTL_SECONDS:
+        return fallback
+    if ENABLE_WORKER_API:
+        try:
+            client = get_http_client()
+            resp = await client.get(
+                f"{CLOUDFLARE_WORKER_URL}/api/user/settings",
+                params={"telegram_id": str(telegram_id)},
+                headers=get_worker_headers(),
+                timeout=2.0,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                if data.get("ok") and data.get("has_profile") and data.get("lang"):
+                    resolved = resolve_lang(data.get("lang"), telegram_lang_code)
+                    _prune_cache(_USER_LANG, USER_CACHE_MAX_SIZE)
+                    _USER_LANG[telegram_id] = resolved
+                    _USER_LANG_MISS_TS.pop(telegram_id, None)
+                    return resolved
+            _prune_cache(_USER_LANG_MISS_TS, USER_CACHE_MAX_SIZE)
+            _USER_LANG_MISS_TS[telegram_id] = now_mono
+        except Exception as e:
+            _prune_cache(_USER_LANG_MISS_TS, USER_CACHE_MAX_SIZE)
+            _USER_LANG_MISS_TS[telegram_id] = now_mono
+            logger.debug(f"Lettura lingua utente {telegram_id} fallita: {e}")
+    return fallback
+
+
+async def sync_user_profile_to_worker(
+    telegram_id: int,
+    username: Optional[str] = None,
+    first_name: Optional[str] = None,
+    lang: Optional[str] = None,
+    detected_lang: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Sincronizza lingua/profilo utente su Cloudflare D1 senza sovrascrivere preferenze manuali."""
+    is_group_id = telegram_id < 0
+    if is_group_id:
+        return False, DEFAULT_LANG
+
+    fallback_lang = resolve_lang(lang or _USER_LANG.get(telegram_id), detected_lang)
+    if lang is not None:
+        _prune_cache(_USER_LANG, USER_CACHE_MAX_SIZE)
+        _USER_LANG[telegram_id] = resolve_lang(lang)
+        _USER_LANG_MISS_TS.pop(telegram_id, None)
+
+    if not ENABLE_WORKER_API:
+        return False, _USER_LANG.get(telegram_id, fallback_lang)
+
+    payload: Dict[str, Any] = {"telegram_id": telegram_id}
+    if username is not None:
+        payload["username"] = username
+    if first_name is not None:
+        payload["first_name"] = first_name
+    if lang is not None:
+        payload["lang"] = resolve_lang(lang)
+    if detected_lang is not None:
+        payload["detected_lang"] = resolve_lang(detected_lang)
+
+    try:
+        client = get_http_client()
+        resp = await client.post(
+            f"{CLOUDFLARE_WORKER_URL}/api/user/settings",
+            json=payload,
+            headers=get_worker_headers(),
+            timeout=3.0,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            if data.get("ok"):
+                resolved = resolve_lang(
+                    data.get("lang") or lang or _USER_LANG.get(telegram_id),
+                    detected_lang,
+                )
+                _prune_cache(_USER_LANG, USER_CACHE_MAX_SIZE)
+                _USER_LANG[telegram_id] = resolved
+                _USER_LANG_MISS_TS.pop(telegram_id, None)
+                return True, resolved
+    except Exception as e:
+        logger.warning(f"Sync profilo su Cloudflare D1 fallito ({telegram_id}): {e}")
+    return False, _USER_LANG.get(telegram_id, fallback_lang)
+
+
+def now_rome() -> datetime:
+    """Restituisce la data/ora corrente nel fuso Europe/Rome."""
+    return datetime.now(ROME_TZ)
+
+
+def current_meal_type(now_dt: Optional[datetime] = None) -> str:
+    """Restituisce 'Pranzo' o 'Cena' in base all'orario italiano."""
+    ref = now_dt or now_rome()
+    return "Cena" if ref.time() >= DINNER_SWITCH_TIME else "Pranzo"
+
+
+def get_holiday_status(canteen_id: str, date_obj) -> str:
+    for f_period in FESTE.get(canteen_id, []):
         try:
             start_date = datetime.strptime(f_period["start_date"], "%Y-%m-%d").date()
             end_date = datetime.strptime(f_period["end_date"], "%Y-%m-%d").date()
             if start_date <= date_obj <= end_date:
-                return f_period["status"]
+                return f_period.get("status", "normal")
         except Exception:
             continue
     return "normal"
 
-def get_canteen_meal_availability(canteen_id, date_obj):
+
+def get_canteen_meal_availability(canteen_id: str, date_obj) -> Tuple[bool, bool]:
     """Restituisce (ha_pranzo, ha_cena) per la mensa nella data specificata."""
     canteen = next((c for c in CANTEENS_FULL if c.get("id") == canteen_id), None)
     if not canteen:
         return False, False
     day_idx = date_obj.weekday()
-    oh_mensa = canteen.get("opening_hours", {}).get("mensa", {})
-    slots = oh_mensa.get(str(day_idx), [])
-    has_lunch = any(int(s.split(":")[0]) < 16 for s in slots)
-    has_dinner = any(int(s.split(":")[0]) >= 16 for s in slots)
+    slots = canteen.get("opening_hours", {}).get("mensa", {}).get(str(day_idx), [])
+    parsed_hours = [h for s in slots if (h := _parse_slot_hour(s)) is not None]
+    has_lunch = any(h < 16 for h in parsed_hours)
+    has_dinner = any(h >= 16 for h in parsed_hours)
     day_status = get_holiday_status(canteen_id, date_obj)
     if day_status == "closed":
         return False, False
-    elif day_status == "lunch_only":
+    if day_status == "lunch_only":
         has_dinner = False
     elif day_status == "dinner_only":
         has_lunch = False
     return has_lunch, has_dinner
 
-def get_future_closures_text(canteen_id, target_date):
-    """Calcola se ci sono chiusure future rispetto alla data target"""
-    canteen_feste = FESTE.get(canteen_id, [])
-    for f_period in canteen_feste:
+
+def get_future_closures_text(canteen_id: str, target_date, lang: str = DEFAULT_LANG) -> str:
+    """Restituisce eventuale avviso localizzato di chiusura futura per festività."""
+    for f_period in FESTE.get(canteen_id, []):
         try:
             start_date = datetime.strptime(f_period["start_date"], "%Y-%m-%d").date()
             end_date = datetime.strptime(f_period["end_date"], "%Y-%m-%d").date()
-            
             if start_date > target_date and f_period.get("status") == "closed":
-                start_str = start_date.strftime("%d/%m")
-                end_str = end_date.strftime("%d/%m")
-                return f"<i>Chiusa dal {start_str} al {end_str} per festività</i>"
+                return t(
+                    "menu.future_closure",
+                    lang,
+                    start=start_date.strftime("%d/%m"),
+                    end=end_date.strftime("%d/%m"),
+                )
         except Exception:
             continue
     return ""
 
-# Carica il file rates.json
-def load_rates():
-    for d in [DATA_DIR, BASE_DATA_DIR]:
-        path = os.path.join(d, "rates.json")
-        if os.path.exists(path):
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception as e:
-                logger.error(f"Errore caricamento rates.json: {e}")
-    logger.error("Errore: rates.json non trovato!")
-    return []
 
-RATES = load_rates()
-
-# Carica il file combinations.json
-def load_combinations():
-    for d in [DATA_DIR, BASE_DATA_DIR]:
-        path = os.path.join(d, "combinations.json")
-        if os.path.exists(path):
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception as e:
-                logger.error(f"Errore caricamento combinations.json: {e}")
-    logger.error("Errore: combinations.json non trovato!")
-    return {}
-
-COMBINATIONS = load_combinations()
-
-
-
-
-def get_menu_text(date_str, meal_type, canteen_name=None):
-    """Recupera il testo del menù per una data, un tipo di pasto e una mensa specifica."""
-    day_menu = MENU.get(date_str)
-    
-    # Intestazione Data Decorativa
-    header = ""
-    try:
-        dt = datetime.strptime(date_str, "%Y-%m-%d")
-        date_pretty = format_date_it(dt)
-        if canteen_name:
-            canteen_clean = canteen_name.replace("Mensa ", "").upper()
-            header = f"『 {canteen_clean} 』\n_{date_pretty}_\n\n"
-        else:
-            header = f"『 {date_pretty} 』\n\n"
-    except Exception:
-        header = f"『 {date_str} 』\n\n"
-
-    if not day_menu:
-        return f"{header}ʕ ´•̥̥̥ ᴥ•̥̥̥ ʔ Oh no... Nessun menù disponibile per questa data."
-
-    meal_menu = day_menu.get(meal_type)
-    
-    # A volte potrebbe esserci la data ma non il tipo di pasto
-    if not meal_menu:
-         return f"{header}ʕ ´•̥̥̥ ᴥ•̥̥̥ ʔ Oh no... Nessun menù disponibile per il {meal_type.lower()}."
-
-    is_all_mode = (canteen_name == "TUTTE")
-    if not is_all_mode and canteen_name:
-        c_id_match = next((k for k, v in CANTEENS.items() if v == canteen_name), None)
-        if c_id_match:
-            try:
-                date_obj = datetime.strptime(date_str, "%Y-%m-%d").date()
-                holiday_status = get_holiday_status(c_id_match, date_obj)
-                if holiday_status == "closed":
-                    return f"{header}ʕ ´•̥̥̥ ᴥ•̥̥̥ ʔ Oh no... Nessun piatto disponibile per questa mensa."
-                elif holiday_status == "lunch_only" and meal_type.lower() == "cena":
-                    return f"{header}ʕ ´•̥̥̥ ᴥ•̥̥̥ ʔ Oh no... Nessun piatto disponibile per questa mensa."
-                elif holiday_status == "dinner_only" and meal_type.lower() == "pranzo":
-                    return f"{header}ʕ ´•̥̥̥ ᴥ•̥̥̥ ʔ Oh no... Nessun piatto disponibile per questa mensa."
-            except Exception:
-                pass
-
-    # Calcoliamo le mense attive per questo pasto se siamo in modalità TUTTE
-    active_canteens = set()
-    if is_all_mode:
-        for cat, dishes in meal_menu.items():
-            if dishes:
-                for dish in dishes:
-                    if isinstance(dish, dict):
-                        available = dish.get("available_at", [])
-                        active_canteens.update(available)
-
-    text = header
-    has_dishes = False
-
-    # Itera sulle categorie (es. Primi Piatti, Secondi Piatti)
-    for category, dishes in meal_menu.items():
-        if dishes: 
-            # Filtra i piatti per mensa
-            filtered_dishes = []
-            for dish in dishes:
-                if isinstance(dish, dict):
-                    # Se il piatto ha la lista 'available_at', controlliamo se la mensa è inclusa
-                    available = dish.get("available_at", [])
-                    if canteen_name and canteen_name != "TUTTE" and available:
-                        if canteen_name in available:
-                            filtered_dishes.append(dish)
-                    else:
-                        # Se non c'è filtro mensa o siamo in modalità TUTTE, mostriamo tutto
-                        filtered_dishes.append(dish)
-                else:
-                    # Stringa semplice (vecchio formato), mostra sempre
-                    filtered_dishes.append(dish)
-
-            if filtered_dishes:
-                has_dishes = True
-                clean_category = category.upper().replace(" PIATTI", "")
-                text += f"*{clean_category}*\n"
-                for dish in filtered_dishes:
-                    if isinstance(dish, dict):
-                        name = dish.get("name", "").strip().capitalize()
-                        link = dish.get("link")
-                        
-                        # Aggiunta logica "Solo in..."
-                        suffix = ""
-                        if is_all_mode:
-                            available = dish.get("available_at", [])
-                            if available:
-                                dish_canteens = set(available)
-                                # Se il piatto non è disponibile in tutte le mense attive, mostriamo dove lo è
-                                # Usiamo active_canteens calcolato all'inizio della funzione
-                                if dish_canteens != active_canteens and len(active_canteens) > 1:
-                                    # Formatta i nomi delle mense (rimuovi "Mensa ")
-                                    short_canteens = [c.replace("Mensa ", "") for c in available]
-                                    suffix = f" (Solo {', '.join(short_canteens)})"
-
-                        if link:
-                            text += f"- [{name}]({link}){suffix}\n"
-                        else:
-                            text += f"- {name}{suffix}\n"
-                    else:
-                        text += f"- {dish.capitalize()}\n"
-                text += "\n"
-            
-    if not has_dishes:
-        return f"{header}ʕ ´•̥̥̥ ᴥ•̥̥̥ ʔ Oh no... Nessun piatto disponibile per questa mensa."
-
-    text += "ʕ•ᴥ•ʔﾉ♡ Buon Appetito!"
-    return text
-
-def get_canteen_selection_keyboard():
-    """Tastiera per selezionare la mensa."""
-    buttons = []
-    # Ordina per nome per consistenza
-    sorted_canteens = sorted(CANTEENS.items(), key=lambda x: x[1])
-    
-    # Aggiungi bottone TUTTE
-    buttons.append([InlineKeyboardButton("TUTTE", callback_data="sel_canteen|all")])
-
-    for c_id, c_name in sorted_canteens:
-        # Pulisci o accorcia il nome se serve, per ora usiamo il nome completo
-        clean_name = c_name.replace("Mensa ", "")
-        buttons.append([InlineKeyboardButton(clean_name, callback_data=f"sel_canteen|{c_id}")])
-        
-    return InlineKeyboardMarkup(buttons)
-
-
-
-def format_date_it(date_obj):
-    days = ["LUN", "MAR", "MER", "GIO", "VEN", "SAB", "DOM"]
-    months = ["", "GEN", "FEB", "MAR", "APR", "MAG", "GIU", "LUG", "AGO", "SET", "OTT", "NOV", "DIC"]
-    return f"{days[date_obj.weekday()]} {date_obj.day} {months[date_obj.month]}"
-
-def get_dish_schedule(dish_name):
-    """Genera il testo con la lista delle future occorrenze del piatto (senza emoji)."""
-    target_clean = dish_name.strip().upper()
-    occurrences = []
-    today = datetime.now(pytz.timezone('Europe/Rome')).date()
-    sorted_dates = sorted(MENU.keys())
-    
-    for date_str in sorted_dates:
-        try:
-             menu_date = datetime.strptime(date_str, "%Y-%m-%d").date()
-        except ValueError:
-             continue
-        
-        if menu_date < today:
-             continue
-             
-        days_diff = (menu_date - today).days
-        day_menu = MENU[date_str]
-        
-        for meal in ["Pranzo", "Cena"]:
-             if meal in day_menu:
-                 found_canteens = []
-                 found = False
-                 
-                 for cat_dishes in day_menu[meal].values():
-                     if not cat_dishes: continue
-                     
-                     for d in cat_dishes:
-                         d_name = ""
-                         d_canteens = []
-                         if isinstance(d, dict):
-                             d_name = d.get("name", "").strip().upper()
-                             d_canteens = d.get("available_at", [])
-                         else:
-                             d_name = d.strip().upper()
-                             
-                         if d_name == target_clean:
-                             found = True
-                             if d_canteens:
-                                 found_canteens.extend(d_canteens)
-                 
-                 if found:
-                     unique_canteens = sorted(list(set(found_canteens)))
-                     occurrences.append({
-                         "date": menu_date,
-                         "diff": days_diff,
-                         "meal": "P" if meal == "Pranzo" else "C",
-                         "canteens": unique_canteens
-                     })
-    
-    if not occurrences:
-        return f"*{target_clean}*\n\nNessuna occorrenza futura trovata."
-
-    # Costruisci il messaggio
-    # Header: nome piatto in caps e bold
-    # SPAZIO TRA TITOLO E LISTA
-    text_lines = [f"*{target_clean}*", ""]
-    
-    list_lines = []
-    
-    # Helper per formattazione data lista
-    days_short = ["LUN", "MAR", "MER", "GIO", "VEN", "SAB", "DOM"]
-    # Mesi abbreviati per risparmiare spazio e far entrare le mense
-    months_short = ["", "GEN", "FEB", "MAR", "APR", "MAG", "GIU", "LUG", "AGO", "SET", "OTT", "NOV", "DIC"]
-
-    MAX_OCC = 60
-    has_more = len(occurrences) > MAX_OCC
-    
-    for occ in occurrences[:MAX_OCC]:
-        d = occ["date"]
-        wd = days_short[d.weekday()]
-        day_month = f"{d.day} {months_short[d.month]}"
-        diff_str = f"{occ['diff']}G" # Accorciato GG in G
-        meal_flag = occ["meal"]
-        
-        # Mense: M. Martiri -> Martiri
-        c_list = []
-        for c in occ["canteens"]:
-            c_clean = c.replace("Mensa ", "").upper()
-            c_list.append(c_clean)
-        
-        c_str = ", ".join(c_list)
-        if not c_str:
-             c_str = "-"
-
-        # Allineamento ottimizzato per colonna Mense
-        # ES: MAR 17 MAR  33G P Martiri
-        # wd (3) + 1
-        # day_month (6) + 1 ("17 MAR")
-        # diff (4) + 1 ("33G")
-        # meal (1) + 1 ("P")
-        # c_str
-        
-        line = f"{wd:<3} {day_month:<6} {diff_str:<4} {meal_flag} {c_str}"
-        list_lines.append(line)
-        
-    if has_more:
-        list_lines.append("")
-        list_lines.append(f"... {len(occurrences) - MAX_OCC} altre")
-    
-    # Unico blocco codice per allineamento
-    text_lines.append("```")
-    text_lines.extend(list_lines)
-    text_lines.append("```")
-    
-    return "\n".join(text_lines)
-
-def get_update_keyboard(dish_name):
-    """Tastiera con bottone Aggiorna per i risultati di ricerca."""
-    # Tagliamo il nome se troppo lungo per evitare errori API (limite 64 bytes totali)
-    # upd| è 4 char, restano 60.
-    safe_name = dish_name.strip().upper()
-    if len(safe_name.encode('utf-8')) > 50:
-         safe_name = safe_name[:50]
-         
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("AGGIORNA", callback_data=f"upd|{safe_name}")]
-    ])
-
-def build_dish_rich_message(dish_name: str):
-    """Costruisce il Rich Message (Bot API 10.3) con tabella per la programmazione del piatto e i fallback."""
-    target_clean = dish_name.strip().upper()
-    occurrences = []
-    today = datetime.now(pytz.timezone('Europe/Rome')).date()
-    sorted_dates = sorted(MENU.keys())
-    
-    for date_str in sorted_dates:
-        try:
-            menu_date = datetime.strptime(date_str, "%Y-%m-%d").date()
-        except ValueError:
-            continue
-        
-        if menu_date < today:
-            continue
-            
-        days_diff = (menu_date - today).days
-        day_menu = MENU[date_str]
-        
-        for meal in ["Pranzo", "Cena"]:
-            if meal in day_menu:
-                found_canteens = []
-                found = False
-                
-                for cat_dishes in day_menu[meal].values():
-                    if not cat_dishes: 
-                        continue
-                    
-                    for d in cat_dishes:
-                        if isinstance(d, dict):
-                            d_name = d.get("name", "").strip().upper()
-                            d_canteens = d.get("available_at", [])
-                        else:
-                            d_name = d.strip().upper()
-                            d_canteens = []
-                            
-                        if d_name == target_clean:
-                            found = True
-                            if d_canteens:
-                                found_canteens.extend(d_canteens)
-                
-                if found:
-                    unique_canteens = sorted(list(set(found_canteens)))
-                    occurrences.append({
-                        "date": menu_date,
-                        "diff": days_diff,
-                        "meal": "P" if meal == "Pranzo" else "C",
-                        "canteens": unique_canteens
-                    })
-
-    safe_name = target_clean
-    if len(safe_name.encode('utf-8')) > 50:
-        safe_name = safe_name[:50]
-
-    blocks = [
-        {
-            "type": "heading",
-            "size": 1,
-            "text": target_clean
-        }
-    ]
-
-    days_short = ["LUN", "MAR", "MER", "GIO", "VEN", "SAB", "DOM"]
-    months_short = ["", "GEN", "FEB", "MAR", "APR", "MAG", "GIU", "LUG", "AGO", "SET", "OTT", "NOV", "DIC"]
-
-    if not occurrences:
-        blocks.append({
-            "type": "paragraph",
-            "text": "Nessuna occorrenza futura trovata nei menù pubblicati."
-        })
-    else:
-        blocks.append({
-            "type": "paragraph",
-            "text": "Programmazione nei menù dei prossimi giorni:"
-        })
-
-        table_rows = [
-            [
-                {"text": "DATA", "is_header": True, "align": "left"},
-                {"text": "PASTO", "is_header": True, "align": "center"},
-                {"text": "MENSE", "is_header": True, "align": "left"}
-            ]
-        ]
-
-        MAX_OCC = 40
-        for occ in occurrences[:MAX_OCC]:
-            d = occ["date"]
-            wd = days_short[d.weekday()]
-            diff = occ["diff"]
-            month_name = months_short[d.month]
-            
-            if diff == 0:
-                date_label = f"OGGI ({d.day} {month_name})"
-            elif diff == 1:
-                date_label = f"DOMANI ({d.day} {month_name})"
-            else:
-                date_label = f"{wd} {d.day} {month_name} ({diff}G)"
-            
-            meal_label = "PRANZO" if occ["meal"] == "P" else "CENA"
-            
-            if len(occ["canteens"]) >= len(CANTEENS) and len(CANTEENS) > 0:
-                canteen_label = "TUTTE"
-            elif occ["canteens"]:
-                canteen_label = ", ".join([c.replace("Mensa ", "").upper() for c in occ["canteens"]])
-            else:
-                canteen_label = "-"
-
-            table_rows.append([
-                {"text": date_label, "align": "left"},
-                {"text": meal_label, "align": "center"},
-                {"text": canteen_label, "align": "left"}
-            ])
-
-        blocks.append({
-            "type": "table",
-            "cells": table_rows
-        })
-
-        if len(occurrences) > MAX_OCC:
-            blocks.append({
-                "type": "paragraph",
-                "text": f"... altre {len(occurrences) - MAX_OCC} occorrenze future non mostrate."
-            })
-
-    blocks.append({
-        "type": "buttons",
-        "align": "center",
-        "buttons": [
-            {"text": "AGGIORNA", "callback_data": f"upd_rm|{safe_name}"}
-        ]
-    })
-
-    fallback_text = get_dish_schedule(dish_name)
-    fallback_markup = get_update_keyboard(dish_name)
-    return blocks, fallback_text, fallback_markup
-
-def _get_ephemeral_id(message):
-    """Estrae l'ephemeral_message_id da un oggetto Message, cercando in api_kwargs se il campo non è mappato nativamente."""
-    # 1. Campo nativo (versioni future della libreria)
-    eph_id = getattr(message, "ephemeral_message_id", None)
-    if eph_id:
-        return eph_id
-    # 2. Campo nei dati raw non mappati dalla libreria
-    api_kw = getattr(message, "api_kwargs", {}) or {}
-    eph_id = api_kw.get("ephemeral_message_id")
-    if eph_id:
-        return eph_id
-    return None
-
-async def safe_edit_message(bot, query, text: str = None, rich_blocks: list = None, reply_markup = None, parse_mode = ParseMode.MARKDOWN):
-    """Modifica un messaggio supportando sia messaggi effimeri nei gruppi sia messaggi standard o inline."""
-    is_group = bool(query.message and query.message.chat.type in ("group", "supergroup"))
-    eph_id = _get_ephemeral_id(query.message) if query.message else None
-    
-    if rich_blocks is not None:
-        if query.inline_message_id:
-            rich_payload = {
-                "inline_message_id": query.inline_message_id,
-                "rich_message": {"blocks": rich_blocks}
-            }
-            await bot._post("editMessageText", data=rich_payload)
-            return
-        
-        if is_group and eph_id:
-            eph_payload = {
-                "chat_id": query.message.chat_id,
-                "receiver_user_id": query.from_user.id,
-                "ephemeral_message_id": eph_id,
-                "rich_message": {"blocks": rich_blocks}
-            }
-            try:
-                await bot._post("editEphemeralMessageText", data=eph_payload)
-                return
-            except Exception as e:
-                logger.info(f"editEphemeralMessageText fallito ({e}), provo editMessageText standard.")
-        
-        rich_payload = {
-            "chat_id": query.message.chat_id,
-            "message_id": query.message.message_id,
-            "rich_message": {"blocks": rich_blocks}
-        }
-        await bot._post("editMessageText", data=rich_payload)
-        return
-
-    # Modifica testuale
-    if query.inline_message_id:
-        await bot.edit_message_text(
-            inline_message_id=query.inline_message_id,
-            text=text,
-            reply_markup=reply_markup,
-            parse_mode=parse_mode,
-            disable_web_page_preview=True
-        )
-        return
-
-    if is_group and eph_id:
-        try:
-            payload = {
-                "chat_id": query.message.chat_id,
-                "receiver_user_id": query.from_user.id,
-                "ephemeral_message_id": eph_id,
-                "text": text,
-                "parse_mode": "HTML" if parse_mode == ParseMode.HTML else "Markdown",
-                "disable_web_page_preview": True
-            }
-            if reply_markup:
-                payload["reply_markup"] = reply_markup.to_dict() if hasattr(reply_markup, "to_dict") else reply_markup
-            await bot._post("editEphemeralMessageText", data=payload)
-            return
-        except Exception as e:
-            logger.info(f"editEphemeralMessageText testo fallito ({e}), provo editMessageText standard.")
-
-    await query.edit_message_text(
-        text=text,
-        reply_markup=reply_markup,
-        parse_mode=parse_mode,
-        disable_web_page_preview=True
-    )
-
-async def edit_dish_rich_message(query, bot, dish_name: str):
-    """Aggiorna la programmazione del piatto in formato Rich Message con supporto messaggi effimeri e fallback."""
-    blocks, fallback_text, fallback_markup = build_dish_rich_message(dish_name)
-    try:
-        await safe_edit_message(bot, query, rich_blocks=blocks)
-    except BadRequest as e:
-        if "Message is not modified" in str(e):
-            return
-        logger.warning(f"Rich dish edit fallito con BadRequest ({e}), provo fallback.")
-        try:
-            await safe_edit_message(bot, query, text=fallback_text, reply_markup=fallback_markup, parse_mode=ParseMode.MARKDOWN)
-        except Exception:
-            pass
-    except Exception as e:
-        logger.warning(f"Rich dish edit fallito ({e}), provo fallback.")
-        try:
-            await safe_edit_message(bot, query, text=fallback_text, reply_markup=fallback_markup, parse_mode=ParseMode.MARKDOWN)
-        except Exception:
-            pass
-
-# --- FUNZIONI PER ORARI MENSE ---
-DAYS_REV = ["LUN", "MAR", "MER", "GIO", "VEN", "SAB", "DOM"]
-
-def format_schedule_block(canteen_id, schedule_map):
-    """Calcola la tabella orari formattata per ogni giorno della settimana tenendo conto delle festività."""
-    tz = pytz.timezone('Europe/Rome')
-    now = datetime.now(tz)
-    today_idx = now.weekday()
-
-    effective_schedule = {}
-    for i in range(7):
-        day_date = now.date() - timedelta(days=today_idx) + timedelta(days=i)
-        status = get_holiday_status(canteen_id, day_date)
-        orig_slots = schedule_map.get(str(i), [])
-
-        if status == "closed":
-            effective_schedule[str(i)] = []
-        elif status == "lunch_only":
-            effective_schedule[str(i)] = [s for s in orig_slots if int(s.split(":")[0]) < 16]
-        elif status == "dinner_only":
-            effective_schedule[str(i)] = [s for s in orig_slots if int(s.split(":")[0]) >= 16]
-        else:
-            effective_schedule[str(i)] = orig_slots.copy()
-
-    lines = []
-    for i in range(7):
-        day_date = now.date() - timedelta(days=today_idx) + timedelta(days=i)
-        day_name = DAYS_REV[i]
-
-        day_status = get_holiday_status(canteen_id, day_date)
-        if day_status == "closed":
-            lines.append(f"{day_name:<3} Chiuso per festa")
-            continue
-
-        slots_str = effective_schedule.get(str(i), [])
-        if not slots_str:
-            lines.append(f"{day_name:<3} Chiuso")
-            continue
-
-        first_slot = True
-        for slot in slots_str:
-            if first_slot:
-                lines.append(f"{day_name:<3} {slot}")
-                first_slot = False
-            else:
-                lines.append(f"    {slot}")
-
-    return "\n".join(lines) if lines else "    Chiuso"
-
-def format_canteen_info(canteen):
-    """Genera il testo HTML con le informazioni della mensa (stato, orari, ecc)."""
-    tz = pytz.timezone('Europe/Rome')
-    today_date = datetime.now(tz).date()
-    
-    c_name = canteen["name"]
-    seats = canteen.get("seats", "N/D")
-    
-    message_lines = [f"<b>{c_name.upper()}</b>", ""]
-    
-    if "services" in canteen:
-        services = ", ".join(canteen["services"])
-        message_lines.append(f"<b>Servizi:</b> {services}")
-        
-    message_lines.append(f"<b>Capienza:</b> {seats} posti")
-    message_lines.append("") # Spacer
-    
-    # Orari
-    if "opening_hours" in canteen:
-        oh = canteen["opening_hours"]
-        # Iteriamo su tutti i tipi di orari (mensa, prendi_e_vai, ecc)
-        for service_type, schedule_map in oh.items():
-            schedule_block = format_schedule_block(canteen.get("id"), schedule_map)
-            
-            # Pretty service name
-            svc_title = service_type.replace("_", " ").capitalize()
-            if svc_title.lower() == "mensa":
-                svc_title = "Mensa" # Just explicit
-            
-            message_lines.append(f"<b>{svc_title}</b>")
-            message_lines.append(f"<pre>{schedule_block}</pre>")
-            message_lines.append("")
-
-    day_status = get_holiday_status(canteen.get("id"), today_date)
-    if day_status != "closed":
-        future_closure = get_future_closures_text(canteen.get("id"), today_date)
-        if future_closure:
-            message_lines.append(future_closure)
-            message_lines.append("")
-
-    return "\n".join(message_lines)
-
-def get_info_keyboard(canteen):
-    """Tastiera per sito web e google maps della mensa."""
-    buttons = []
-    row = []
-    if "website" in canteen:
-        row.append(InlineKeyboardButton("SITO WEB", url=canteen["website"]))
-    lat = canteen.get("coordinates", {}).get("lat")
-    lon = canteen.get("coordinates", {}).get("lon")
-    if lat and lon:
-        row.append(InlineKeyboardButton("GOOGLE MAPS", url=f"https://maps.google.com/?q={lat},{lon}"))
-    if row:
-        buttons.append(row)
-    return InlineKeyboardMarkup(buttons) if buttons else None
-
-def build_canteen_info_rich_message(canteen):
-    """Costruisce il Rich Message (Bot API 10.3) con mappa in alto, tabelle orari mensa e prendi e vai, e bottoni sito/maps."""
-    tz = pytz.timezone('Europe/Rome')
-    now = datetime.now(tz)
-    today_idx = now.weekday()
-    today_date = now.date()
-    
-    c_name = canteen["name"]
-    c_id = canteen.get("id")
-    seats = canteen.get("seats", "N/D")
-    lat = canteen.get("coordinates", {}).get("lat")
-    lon = canteen.get("coordinates", {}).get("lon")
-    website = canteen.get("website")
-    maps_url = f"https://maps.google.com/?q={lat},{lon}" if (lat and lon) else None
-    
-    blocks = [
-        {
-            "type": "heading",
-            "size": 1,
-            "text": c_name.upper()
-        }
-    ]
-    
-    # 1. Mappa nativa con coordinate in alto
-    if lat and lon:
-        blocks.append({
-            "type": "map",
-            "location": {
-                "latitude": float(lat),
-                "longitude": float(lon)
-            },
-            "zoom": 16,
-            "width": 640,
-            "height": 360
-        })
-
-    # 2. Informazioni generali (solo Capienza e Servizi, senza stato)
-    info_lines = []
-    if "services" in canteen:
-        services = ", ".join(canteen["services"])
-        info_lines.append(f"Servizi: {services}")
-    info_lines.append(f"Capienza: {seats} posti")
-    
-    blocks.append({
-        "type": "paragraph",
-        "text": "\n".join(info_lines)
-    })
-    
-    # Avviso chiusura festività / futura se presente
-    future_closure = get_future_closures_text(c_id, today_date)
-    if future_closure:
-        clean_closure = re.sub(r"<[^>]+>", "", future_closure).strip()
-        if clean_closure:
-            blocks.append({
-                "type": "paragraph",
-                "text": clean_closure
-            })
-
-    blocks.append({
-        "type": "divider"
-    })
-    
-    blocks.append({
-        "type": "heading",
-        "size": 2,
-        "text": "ORARI MENSA"
-    })
-    
-    # 3. Tabella degli orari della mensa
-    table_rows = [
-        [
-            {"text": "GIORNO", "is_header": True, "align": "left"},
-            {"text": "PRANZO", "is_header": True, "align": "center"},
-            {"text": "CENA", "is_header": True, "align": "center"}
-        ]
-    ]
-    
-    mensa_sched = canteen.get("opening_hours", {}).get("mensa", {})
-    for i in range(7):
-        day_date = today_date - timedelta(days=today_idx) + timedelta(days=i)
-        day_name = DAYS_REV[i]
-        d_status = get_holiday_status(c_id, day_date)
-        
-        if d_status == "closed":
-            pranzo_str = "Chiuso (festa)"
-            cena_str = "Chiuso (festa)"
-        else:
-            orig_slots = mensa_sched.get(str(i), [])
-            if d_status == "lunch_only":
-                pranzo_slots = [s for s in orig_slots if int(s.split(":")[0]) < 16]
-                cena_slots = []
-            elif d_status == "dinner_only":
-                pranzo_slots = []
-                cena_slots = [s for s in orig_slots if int(s.split(":")[0]) >= 16]
-            else:
-                pranzo_slots = [s for s in orig_slots if int(s.split(":")[0]) < 16]
-                cena_slots = [s for s in orig_slots if int(s.split(":")[0]) >= 16]
-                
-            pranzo_str = ", ".join(pranzo_slots) if pranzo_slots else "Chiuso"
-            cena_str = ", ".join(cena_slots) if cena_slots else "Chiuso"
-            
-        table_rows.append([
-            {"text": day_name, "align": "left"},
-            {"text": pranzo_str, "align": "center"},
-            {"text": cena_str, "align": "center"}
-        ])
-        
-    blocks.append({
-        "type": "table",
-        "cells": table_rows
-    })
-    
-    # 4. Tabella orari Prendi e vai se presente
-    pv_sched = canteen.get("opening_hours", {}).get("prendi_e_vai", {})
-    if pv_sched and any(pv_sched.get(str(i)) for i in range(7)):
-        blocks.append({
-            "type": "divider"
-        })
-        blocks.append({
-            "type": "heading",
-            "size": 2,
-            "text": "ORARI PRENDI E VAI"
-        })
-        pv_rows = [
-            [
-                {"text": "GIORNO", "is_header": True, "align": "left"},
-                {"text": "ORARIO", "is_header": True, "align": "center"}
-            ]
-        ]
-        for i in range(7):
-            day_date = today_date - timedelta(days=today_idx) + timedelta(days=i)
-            day_name = DAYS_REV[i]
-            d_status = get_holiday_status(c_id, day_date)
-            if d_status == "closed":
-                s_str = "Chiuso (festa)"
-            else:
-                slots = pv_sched.get(str(i), [])
-                s_str = ", ".join(slots) if slots else "Chiuso"
-            pv_rows.append([
-                {"text": day_name, "align": "left"},
-                {"text": s_str, "align": "center"}
-            ])
-        blocks.append({
-            "type": "table",
-            "cells": pv_rows
-        })
-            
-    # 5. Pulsanti per Sito Web e Google Maps (nessun bottone aggiorna, nessun link diretto nel testo)
-    buttons_row = []
-    if website:
-        buttons_row.append({"text": "SITO WEB", "url": website})
-    if maps_url:
-        buttons_row.append({"text": "GOOGLE MAPS", "url": maps_url})
-        
-    if buttons_row:
-        blocks.append({
-            "type": "buttons",
-            "align": "center",
-            "buttons": buttons_row
-        })
-
-    fallback_text = format_canteen_info(canteen)
-    fallback_markup = get_info_keyboard(canteen)
-    return blocks, fallback_text, fallback_markup
-
-def get_rates_for_isee(isee_value):
+def get_rates_for_isee(isee_value: float) -> Optional[Dict[str, Any]]:
     """Trova la fascia di prezzo corrispondente al valore ISEE."""
     if isee_value < 0:
         return None
-        
     for band in RATES:
         min_i = band.get("min_isee")
         max_i = band.get("max_isee")
-        
+        if band.get("scholarship"):
+            continue
         match = True
         if min_i is not None:
-             # For the very first band (starts at 0), we want to include 0 probably.
-             if min_i == 0:
-                 if isee_value < 0: match = False
-             else:
-                 if isee_value <= min_i: match = False
-                 
-        if max_i is not None and match:
-            if isee_value > max_i:
+            if min_i == 0:
+                if isee_value < 0:
+                    match = False
+            elif isee_value <= min_i:
                 match = False
-                
+        if max_i is not None and match and isee_value > max_i:
+            match = False
         if match:
             return band
-            
-    # If no band matched (e.g. > max of all bands? Last band has max_isee: null)
-    # The last band has max_isee: null, so it catches everything above 100000.
     return None
 
-def get_rate_message_text(band, note=None):
-    """
-    Costruisce il testo del messaggio con le tariffe per una specifica fascia.
-    """
-    header_msg = f"*TARIFFE PER FASCIA {band.get('original_label', '')}*"
-    
-    code_lines = []
-    items_ord = [
-        ("pasto_completo", "PASTO COMPLETO"),
-        ("pasto_ridotto_a", "PASTO RIDOTTO A"),
-        ("pasto_ridotto_b", "PASTO RIDOTTO B"),
-        ("pasto_ridotto_c", "PASTO RIDOTTO C")
-    ]
-    
-    first = True
-    for key, label in items_ord:
-        if not first:
-            code_lines.append("-----------")
-        first = False
-        
-        price = band.get(key)
-        if price is not None:
-            price_fmt = "GRATUITO" if price == 0 else f"€ {price:.2f}"
-        else:
-            price_fmt = "N/A"
-        
-        desc = COMBINATIONS.get(key, "")
-        
-        code_lines.append(f"{label} {price_fmt}")
-        if desc:
-            code_lines.append(desc)
 
-    final_msg = f"{header_msg}\n\n```\n" + "\n".join(code_lines) + "\n```"
-    
-    if note:
-        final_msg += f"\n\n{note}"
-        
-    return final_msg
+def collect_dish_occurrences(dish_name: str, today_date=None) -> List[Dict[str, Any]]:
+    """Raccoglie le occorrenze future di un piatto nei menù pubblicati."""
+    target_clean = dish_name.strip().upper()
+    today = today_date or now_rome().date()
+    occurrences: List[Dict[str, Any]] = []
 
-def build_all_rates_rich_message():
-    """Costruisce la tabella completa di tutte le tariffe ISEE in formato Rich Message (Bot API 10.3)."""
-    blocks = [
-        {
-            "type": "heading",
-            "size": 1,
-            "text": "TABELLA TARIFFE ISEE"
-        },
-        {
-            "type": "paragraph",
-            "text": "Tariffe agevolate del servizio ristorazione DSU Toscana per fascia ISEE:"
-        }
-    ]
-
-    header_row = [
-        {"text": "FASCIA ISEE", "is_header": True, "align": "left"},
-        {"text": "COMPLETO", "is_header": True, "align": "center"},
-        {"text": "RID. A", "is_header": True, "align": "center"},
-        {"text": "RID. B", "is_header": True, "align": "center"},
-        {"text": "RID. C", "is_header": True, "align": "center"}
-    ]
-
-    table_rows = [header_row]
-    for r in RATES:
-        if r.get("scholarship"):
-            label = "Borsisti ARDSU"
-        else:
-            orig = r.get("original_label", "")
-            label = orig.replace("≤ € ", "≤ ").replace("> € ", "> ").replace(" ≤ € ", " - ")
-        
-        comp_v = r.get("pasto_completo", 0)
-        ra_v = r.get("pasto_ridotto_a", 0)
-        rb_v = r.get("pasto_ridotto_b", 0)
-        rc_v = r.get("pasto_ridotto_c", 0)
-
-        comp = "Gratis" if comp_v == 0 else f"€ {comp_v:.2f}"
-        ra = "Gratis" if ra_v == 0 else f"€ {ra_v:.2f}"
-        rb = "Gratis" if rb_v == 0 else f"€ {rb_v:.2f}"
-        rc = "Gratis" if rc_v == 0 else f"€ {rc_v:.2f}"
-
-        table_rows.append([
-            {"text": label, "align": "left"},
-            {"text": comp, "align": "center"},
-            {"text": ra, "align": "center"},
-            {"text": rb, "align": "center"},
-            {"text": rc, "align": "center"}
-        ])
-
-    blocks.append({
-        "type": "table",
-        "cells": table_rows
-    })
-
-    blocks.append({
-        "type": "divider"
-    })
-
-    blocks.append({
-        "type": "heading",
-        "size": 2,
-        "text": "LEGENDA PASTI"
-    })
-
-    blocks.append({
-        "type": "paragraph",
-        "text": (
-            "• Pasto Completo: 1 primo, 1 secondo, 1 contorno, 1 frutto o dessert, pane e bevanda\n"
-            "• Pasto Ridotto A: 1 primo, 1 contorno, 1 frutto o dessert, pane e bevanda\n"
-            "• Pasto Ridotto B: 1 secondo, 1 contorno, 1 frutto o dessert, pane e bevanda\n"
-            "• Pasto Ridotto C: 1 primo o 1 secondo o 2 contorni, 1 frutto o dessert, pane e bevanda"
-        )
-    })
-
-    blocks.append({
-        "type": "divider"
-    })
-
-    blocks.append({
-        "type": "paragraph",
-        "text": [
-            "Per il regolamento completo visita il sito ",
-            {"type": "url", "text": "DSU Toscana", "url": "https://www.dsu.toscana.it/-/tariffa-agevolata-su-base-isee"},
-            "."
-        ]
-    })
-
-    fallback_text = (
-        "*TABELLA TARIFFE ISEE DSU TOSCANA*\n\n"
-        "Verifica le agevolazioni e i dettagli direttamente sul sito di DSU: https://www.dsu.toscana.it/-/tariffa-agevolata-su-base-isee"
-    )
-    fallback_markup = None
-    return blocks, fallback_text, fallback_markup
-
-def build_rate_rich_message(band, isee_val=None):
-    """Costruisce il Rich Message con tabella per una specifica fascia ISEE (Bot API 10.3)."""
-    orig_label = band.get("original_label", "")
-    if band.get("scholarship"):
-        heading_title = "TARIFFE IDONEI BORSA ARDSU"
-    else:
-        heading_title = f"TARIFFE FASCIA {orig_label.upper()}"
-
-    blocks = [
-        {
-            "type": "heading",
-            "size": 1,
-            "text": heading_title
-        }
-    ]
-
-    if isee_val is not None and not band.get("scholarship"):
-        blocks.append({
-            "type": "paragraph",
-            "text": f"Valore ISEE: € {isee_val:,.2f}"
-        })
-
-    items_ord = [
-        ("pasto_completo", "Pasto Completo"),
-        ("pasto_ridotto_a", "Pasto Ridotto A"),
-        ("pasto_ridotto_b", "Pasto Ridotto B"),
-        ("pasto_ridotto_c", "Pasto Ridotto C")
-    ]
-
-    table_rows = [
-        [
-            {"text": "TIPO DI PASTO", "is_header": True, "align": "left"},
-            {"text": "PREZZO", "is_header": True, "align": "center"}
-        ]
-    ]
-
-    for key, label in items_ord:
-        price = band.get(key)
-        if price is not None:
-            price_str = "Gratuito" if price == 0 else f"€ {price:.2f}"
-        else:
-            price_str = "N/A"
-
-        table_rows.append([
-            {"text": label, "align": "left"},
-            {"text": price_str, "align": "center"}
-        ])
-
-    blocks.append({
-        "type": "table",
-        "cells": table_rows
-    })
-
-    blocks.append({
-        "type": "divider"
-    })
-
-    blocks.append({
-        "type": "heading",
-        "size": 2,
-        "text": "COMPOSIZIONE DEI PASTI"
-    })
-
-    blocks.append({
-        "type": "paragraph",
-        "text": (
-            "• Pasto Completo: 1 primo, 1 secondo, 1 contorno, 1 frutto o dessert, pane e bevanda\n"
-            "• Pasto Ridotto A: 1 primo, 1 contorno, 1 frutto o dessert, pane e bevanda\n"
-            "• Pasto Ridotto B: 1 secondo, 1 contorno, 1 frutto o dessert, pane e bevanda\n"
-            "• Pasto Ridotto C: 1 primo o 1 secondo o 2 contorni, 1 frutto o dessert, pane e bevanda"
-        )
-    })
-
-    blocks.append({
-        "type": "divider"
-    })
-
-    blocks.append({
-        "type": "paragraph",
-        "text": [
-            "Per dettagli e informazioni visita ",
-            {"type": "url", "text": "DSU Toscana", "url": "https://www.dsu.toscana.it/-/tariffa-agevolata-su-base-isee"},
-            "."
-        ]
-    })
-
-    fallback_text = get_rate_message_text(band)
-    fallback_markup = None
-    return blocks, fallback_text, fallback_markup
-
-
-class CustomInputRichMessageContent:
-    """Rappresenta InputRichMessageContent per Telegram Bot API 10.3 nei risultati inline."""
-    def __init__(self, blocks):
-        self.blocks = blocks
-
-    def to_dict(self, recursive=True):
-        return {
-            "rich_message": {
-                "blocks": self.blocks
-            }
-        }
-
-
-async def inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Gestisce le ricerche inline dei piatti."""
-    query = update.inline_query.query
-    results = []
-
-    # Se la query è vuota, mostra il menu di ogni mensa in formato Rich Message (API 10.3)
-    if not query:
-        tz = pytz.timezone('Europe/Rome')
-        now = datetime.now(tz)
-        today = now.strftime("%Y-%m-%d")
-        meal_type = "Cena" if now.time() >= time(15, 0) else "Pranzo"
-        
-        # --- VOCE TUTTE (Rich Message) ---
-        blocks_all, _, _ = build_canteen_rich_message("all", today, meal_type)
-        results.append(
-            InlineQueryResultArticle(
-                id=str(uuid4()),
-                title="TUTTE",
-                description="Visualizza il menù di tutte le mense oggi...",
-                thumbnail_url=get_asset_url("icons/tutte.png"),
-                input_message_content=CustomInputRichMessageContent(blocks_all)
-            )
-        )
-        
-        # Ordiniamo le mense alfabeticamente
-        sorted_canteens = sorted(CANTEENS.items(), key=lambda x: x[1])
-        
-        for c_id, c_name in sorted_canteens:
-            clean_name = c_name.upper()
-            blocks_canteen, _, _ = build_canteen_rich_message(c_id, today, meal_type)
-            results.append(
-                InlineQueryResultArticle(
-                    id=str(uuid4()),
-                    title=clean_name,
-                    description="Visualizza il menù di oggi...",
-                    thumbnail_url=get_asset_url("icons/mensa.png"), 
-                    input_message_content=CustomInputRichMessageContent(blocks_canteen)
-                )
-            )
-
-        # --- SUGGERIMENTI E ISTRUZIONI DI UTILIZZO IN FORMATO RICH MESSAGE (API 10.3) ---
-        instructions = [
-            {
-                "id": "inst_p",
-                "title": "Cerca Piatto",
-                "desc": "p:<piatto> (es. p:Arista)",
-                "blocks": [
-                    {"type": "heading", "size": 1, "text": "CERCA PIATTO"},
-                    {
-                        "type": "paragraph",
-                        "text": "Vuoi sapere in quale mensa e in quali giorni sarà servito un piatto specifico?\nDigita nella chat:\n@cibounipibot p:nome_piatto\n\nEsempio: @cibounipibot p:Arista\n\nIl bot cercherà nei menù di tutte le mense!"
-                    },
-                    {
-                        "type": "buttons",
-                        "align": "center",
-                        "buttons": [
-                            {"text": "PROVA SUBITO", "switch_inline_query_current_chat": "p:"}
-                        ]
-                    }
-                ],
-                "thumb": get_asset_url("icons/info.png")
-            },
-            {
-                "id": "inst_i",
-                "title": "Informazioni Mense",
-                "desc": "i:<mensa> (es. i:Martiri)",
-                "blocks": [
-                    {"type": "heading", "size": 1, "text": "INFORMAZIONI E ORARI MENSE"},
-                    {
-                        "type": "paragraph",
-                        "text": "Vuoi sapere se una mensa è aperta adesso o quali sono i suoi orari?\nDigita nella chat:\n@cibounipibot i:nome_mensa\n\nEsempio: @cibounipibot i:Martiri\n\nOppure digita solo @cibounipibot i: per visualizzare l'elenco completo di tutte le mense!"
-                    },
-                    {
-                        "type": "buttons",
-                        "align": "center",
-                        "buttons": [
-                            {"text": "PROVA SUBITO", "switch_inline_query_current_chat": "i:"}
-                        ]
-                    }
-                ],
-                "thumb": get_asset_url("icons/info.png")
-            },
-            {
-                "id": "inst_t",
-                "title": "Tariffe & ISEE",
-                "desc": "t: <isee> (es. t:21065)",
-                "blocks": [
-                    {"type": "heading", "size": 1, "text": "CALCOLO TARIFFE ISEE"},
-                    {
-                        "type": "paragraph",
-                        "text": "Vuoi sapere esattamente quanto paghi a pasto in base al tuo ISEE?\nDigita nella chat:\n@cibounipibot t:tuo_valore_isee\n\nEsempi:\n• @cibounipibot t:15500\n• @cibounipibot t:borsa (se borsista DSU)\n\nOppure digita solo @cibounipibot t: per visualizzare la tabella riassuntiva di tutte le fasce di costo."
-                    },
-                    {
-                        "type": "buttons",
-                        "align": "center",
-                        "buttons": [
-                            {"text": "PROVA SUBITO", "switch_inline_query_current_chat": "t:"}
-                        ]
-                    }
-                ],
-                "thumb": get_asset_url("icons/info.png")
-            }
-        ]
-
-        for inst in instructions:
-            results.append(
-                InlineQueryResultArticle(
-                    id=inst["id"],
-                    title=inst["title"],
-                    description=inst["desc"],
-                    input_message_content=CustomInputRichMessageContent(inst["blocks"]),
-                    thumbnail_url=inst["thumb"],
-                    thumbnail_width=48, 
-                    thumbnail_height=48
-                )
-            )
-            
-        # --- AGGIUNTA VOCE INSTAGRAM in FONDO (Rich Message) ---
-        results.append(
-            InlineQueryResultArticle(
-                id=str(uuid4()),
-                title="Seguici su Instagram",
-                description="Ora puoi scoprire il menù anche tramite il nostro profilo Instagram.",
-                thumbnail_url=get_asset_url("icons/instagram.png"),
-                input_message_content=CustomInputRichMessageContent([
-                    {"type": "heading", "size": 1, "text": "SEGUICI SU INSTAGRAM"},
-                    {"type": "paragraph", "text": "Scopri i menù del giorno illustrati nelle storie e nei post del nostro profilo e non scordarti di seguirci per rimanere sempre aggiornato!"},
-                    {
-                        "type": "buttons",
-                        "align": "center",
-                        "buttons": [
-                            {"text": "APRI INSTAGRAM", "url": "https://instagram.com/cibounipibot"}
-                        ]
-                    }
-                ])
-            )
-        )
-
-        # --- AGGIUNTA VOCE GITHUB in FONDO (Rich Message) ---
-        results.append(
-            InlineQueryResultArticle(
-                id=str(uuid4()),
-                title="Repository GitHub",
-                description="Mettici una stella!",
-                thumbnail_url=get_asset_url("icons/github.png"),
-                input_message_content=CustomInputRichMessageContent([
-                    {"type": "heading", "size": 1, "text": "REPOSITORY GITHUB"},
-                    {"type": "paragraph", "text": "Il bot è open source! Visita la repository ufficiale su GitHub per vedere il codice sorgente o lasciare una stella al progetto."},
-                    {
-                        "type": "buttons",
-                        "align": "center",
-                        "buttons": [
-                            {"text": "APRI REPOSITORY", "url": "https://github.com/plumkewe/mense-unipi-bot"}
-                        ]
-                    }
-                ])
-            )
-        )
-        
-        await update.inline_query.answer(results, cache_time=0)
-        return
-    
-    # Intercetta query che iniziano con "i:" per info mensa
-    if query.lower().startswith("i:"):
-        # Se la query è solo "i:", mostra lista mense per info
-        search_term = query[2:].strip().lower()
-        
-        for canteen in CANTEENS_FULL:
-            c_name = canteen["name"]
-            c_id = canteen["id"]
-            
-            if search_term in c_name.lower() or not search_term:
-                seats = canteen.get("seats", "N/D")
-                
-                blocks, _, _ = build_canteen_info_rich_message(canteen)
-
-                results.append(
-                    InlineQueryResultArticle(
-                        id=str(uuid4()),
-                        title=f"{c_name} (Informazioni)",
-                        description=f"Capienza: {seats} posti",
-                        thumbnail_url=get_asset_url("icons/mensa.png"), 
-                        input_message_content=CustomInputRichMessageContent(blocks)
-                    )
-                )
-        
-        button = None
-        if not results:
-            button = InlineQueryResultsButton(text="Rimaniamo a Pisa...", start_parameter="help")
-        await update.inline_query.answer(results, cache_time=0, button=button)
-        return
-
-    # Intercetta query che iniziano con "t:" per tariffe
-    if query.lower().startswith("t:"):
-        search_term = query[2:].strip()
-        
-        # Caso 1: Solo "t:" -> Mostra tabella generale in formato Rich Message (API 10.3)
-        if not search_term:
-            blocks_all_rates, _, _ = build_all_rates_rich_message()
-            results.append(
-                InlineQueryResultArticle(
-                    id=str(uuid4()),
-                    title="TABELLA TARIFFE ISEE",
-                    description="Visualizza la tabella riassuntiva di tutte le fasce ISEE...",
-                    thumbnail_url=get_asset_url("icons/table.png"),
-                    input_message_content=CustomInputRichMessageContent(blocks_all_rates)
-                )
-            )
-            await update.inline_query.answer(results, cache_time=0)
-            return
-            
-        # Caso 2: t:<isee> -> Calcola tariffe specifiche con tabella Rich Message (anche per borsa di studio)
-        try:
-            isee_val = None
-            band = None
-            
-            # Controlla se è una keyword per borsa di studio
-            scholarship_keywords = ["borsa", "dsu", "borsista", "scholarship", "gratis", "idoneo"]
-            if any(k in search_term.lower() for k in scholarship_keywords):
-                # Cerca la fascia con "scholarship": true nei dati RATES
-                for r in RATES:
-                    if r.get("scholarship") is True:
-                        band = r
-                        break
-            else:
-                # Altrimenti prova a parsare come numero
-                isee_val = float(search_term.replace(",", "."))
-                band = get_rates_for_isee(isee_val)
-            
-            if band:
-                blocks_rate, _, _ = build_rate_rich_message(band, isee_val)
-                
-                items_ord = [
-                    ("pasto_completo", "PASTO COMPLETO"),
-                    ("pasto_ridotto_a", "PASTO RIDOTTO A"),
-                    ("pasto_ridotto_b", "PASTO RIDOTTO B"),
-                    ("pasto_ridotto_c", "PASTO RIDOTTO C")
-                ]
-                thumb_money = get_asset_url("icons/money.png")
-                
-                # Ognuno invierà il Rich Message con la tabella
-                for key, label in items_ord:
-                    price = band.get(key)
-                    
-                    price_text = ""
-                    if price is not None:
-                        if price == 0:
-                            price_text = "Gratuito"
-                        else:
-                            price_text = f"€ {price:.2f}"
-                    else:
-                        price_text = "N/A"
-
-                    display_title = label.replace("_", " ").title()
-                    
-                    results.append(
-                        InlineQueryResultArticle(
-                            id=str(uuid4()),
-                            title=display_title,
-                            description=price_text,
-                            thumbnail_url=thumb_money,
-                            input_message_content=CustomInputRichMessageContent(blocks_rate)
-                        )
-                    )
-                        
-        except ValueError:
-            # Se il formato non è valido, non mostriamo risultati ma usiamo il bottone in alto
-            results = []
-            button = InlineQueryResultsButton(
-                text="Usa solo i numeri!", 
-                start_parameter="help"
-            )
-            await update.inline_query.answer(results, cache_time=0, button=button)
-            return
-            
-        await update.inline_query.answer(results, cache_time=0)
-        return
-
-    # Intercetta solo le query che iniziano con "p:"
-    if not query.lower().startswith("p:"):
-        return
-
-    search_term = query[2:].strip().lower() # Rimuove "p:"
-
-    results = []
-
-    today = datetime.now(pytz.timezone('Europe/Rome')).date()
-    
-    # Ordina le date del menu
-    sorted_dates = sorted(MENU.keys())
-    
-    seen_dishes = set()
-    count = 0
-    for date_str in sorted_dates:
-        # Controllo rapido per uscire dai loop esterni
-        if len(results) >= 49: 
-            break
-            
+    for date_str in sorted(MENU.keys()):
         try:
             menu_date = datetime.strptime(date_str, "%Y-%m-%d").date()
         except ValueError:
             continue
-            
         if menu_date < today:
             continue
-            
         days_diff = (menu_date - today).days
-        
-        # Cerca nei pasti
-        day_menu = MENU[date_str]
-        
-        for meal in ["Pranzo", "Cena"]:
-            if meal in day_menu:
-                 for category, dishes in day_menu[meal].items():
-                     if not dishes: continue
-                     
-                     for dish in dishes:
-                         # Controllo limite risultati
-                         if len(results) >= 49:
-                             break
-                        
-                         dish_str = dish.get("name", "") if isinstance(dish, dict) else dish
+        day_menu = MENU.get(date_str)
+        if not isinstance(day_menu, dict):
+            continue
 
-                         if search_term in dish_str.lower():
-                             clean_dish_name = dish_str.strip().upper()
-                             
-                             if clean_dish_name in seen_dishes:
-                                 continue
-                             seen_dishes.add(clean_dish_name)
-                             
-                             date_fmt = format_date_it(menu_date)
-                             
-                             # Recupera le mense per questo piatto specifico
-                             canteen_list = []
-                             if isinstance(dish, dict):
-                                 avail = dish.get("available_at", [])
-                                 for c in avail:
-                                     canteen_list.append(c.replace("Mensa ", "").upper())
-                             canteen_desc = ", ".join(canteen_list)
-                             
-                             meal_short = "P" if meal == "Pranzo" else "C"
-                             description_text = f"{date_fmt}  {meal_short}"
-                             if canteen_desc:
-                                 description_text += f"\n{canteen_desc}"
-                             
-                             # Immagine con il numero di giorni
-                             thumb_url = get_asset_url(f"numbers/{days_diff}.png")
-                             
-                             # ID Univoco per il risultato
-                             result_id = str(uuid4())
-                             
-                             # Costruisci il Rich Message con la tabella di programmazione
-                             dish_blocks, _, _ = build_dish_rich_message(clean_dish_name)
+        for meal in ("Pranzo", "Cena"):
+            meal_data = day_menu.get(meal)
+            if not isinstance(meal_data, dict):
+                continue
+            found_canteens: List[str] = []
+            found = False
+            for cat_dishes in meal_data.values():
+                if not isinstance(cat_dishes, list):
+                    continue
+                for d in cat_dishes:
+                    if isinstance(d, dict):
+                        d_name = str(d.get("name") or "").strip().upper()
+                        d_canteens = d.get("available_at", [])
+                    else:
+                        d_name = str(d or "").strip().upper()
+                        d_canteens = []
+                    if d_name == target_clean:
+                        found = True
+                        if d_canteens:
+                            found_canteens.extend(d_canteens)
+            if found:
+                occurrences.append({
+                    "date": menu_date,
+                    "diff": days_diff,
+                    "meal": meal,
+                    "canteens": sorted(set(found_canteens)),
+                })
+    return occurrences
 
-                             results.append(
-                                 InlineQueryResultArticle(
-                                     id=result_id,
-                                     title=clean_dish_name,
-                                     description=description_text,
-                                     thumbnail_url=thumb_url,
-                                     input_message_content=CustomInputRichMessageContent(dish_blocks)
-                                 )
-                             )
-                             count += 1
-    
-    button = None
-    if not results:
-        button = InlineQueryResultsButton(text="Piatto che non servono!", start_parameter="help")
-    await update.inline_query.answer(results, cache_time=5, button=button)
 
-def build_welcome_rich_message(is_group: bool = False):
-    """Costruisce il Rich Message di benvenuto senza emoji, con comandi e funzioni inline in collapse e bottone Instagram."""
-    if is_group:
-        intro_text = "Per consultare i menù e le informazioni utilizza i comandi e le funzioni inline del bot."
-    else:
-        intro_text = "Per vedere il menù di oggi non ti basta che cliccare su uno dei bottoni presenti in basso."
+# ==============================================================================
+# 4. DELIVERY HELPERS (RICH MESSAGES, EFFIMERI, TOPIC FORUM, FALLBACK)
+# ==============================================================================
 
-    blocks = [
-        {
-            "type": "heading",
-            "size": 1,
-            "text": "CIBOUNIPI BOT"
-        },
-        {
-            "type": "paragraph",
-            "text": intro_text
+class CustomInputRichMessageContent:
+    """Rappresenta InputRichMessageContent per Telegram Bot API 10.x nei risultati inline."""
+
+    def __init__(self, blocks: list):
+        self.blocks = blocks
+
+    def to_dict(self, recursive: bool = True) -> Dict[str, Any]:
+        return {
+            "rich_message": {
+                "blocks": self.blocks,
+            }
         }
+
+
+def _get_ephemeral_id(message) -> Optional[Any]:
+    eph_id = getattr(message, "ephemeral_message_id", None)
+    if eph_id:
+        return eph_id
+    api_kw = getattr(message, "api_kwargs", {}) or {}
+    return api_kw.get("ephemeral_message_id")
+
+
+def _get_topic_thread_id(message, chat=None) -> Optional[int]:
+    """Estrae il message_thread_id del topic nei gruppi forum (escludendo General)."""
+    if not message:
+        return None
+    tid = getattr(message, "message_thread_id", None)
+    is_topic = bool(getattr(message, "is_topic_message", False))
+    is_forum = bool(getattr(chat, "is_forum", False)) if chat else False
+    if is_topic and tid:
+        return int(tid)
+    if is_forum and tid and int(tid) != 1:
+        return int(tid)
+    return None
+
+
+def _rich_blockquote(text: str) -> Dict[str, Any]:
+    return {
+        "type": "blockquote",
+        "blocks": [{"type": "paragraph", "text": text}],
+    }
+
+
+def _make_rich_button_blocks(rows: List[List[Dict[str, str]]]) -> List[Dict[str, Any]]:
+    return [
+        {"type": "buttons", "align": "center", "buttons": row}
+        for row in rows
+        if row
     ]
 
-    # Mostriamo i comandi sia in privato che in gruppo (nei gruppi sono effimeri)
-    if is_group:
-        commands_text = (
-            "• /start - Messaggio di benvenuto\n"
-            "• /menu - Menù di oggi\n"
-            "• /links - Link utili DSU e contatti\n\n"
-            "I comandi nei gruppi sono visibili solo a te."
-        )
-    else:
-        commands_text = (
-            "• /start - Messaggio di benvenuto\n"
-            "• /menu - Menù di oggi\n"
-            "• /links - Link utili DSU e contatti"
-        )
-    blocks.append({
-        "type": "details",
-        "summary": "Comandi disponibili",
-        "blocks": [
-            {
-                "type": "paragraph",
-                "text": commands_text
-            }
-        ]
-    })
 
-    blocks.append({
-        "type": "details",
-        "summary": "Funzioni inline",
-        "blocks": [
-            {
-                "type": "paragraph",
-                "text": (
-                    "• Ricerca piatto: @cibounipibot p:nome piatto\n"
-                    "• Menu di oggi: @cibounipibot in chat\n"
-                    "• Info e orari: @cibounipibot i:\n"
-                    "• Tariffe ISEE: @cibounipibot t:"
-                )
-            }
-        ]
-    })
+def _inline_markup_to_rich_blocks(markup) -> List[Dict[str, Any]]:
+    rows = getattr(markup, "inline_keyboard", None)
+    if not rows and isinstance(markup, dict):
+        rows = markup.get("inline_keyboard")
+    if not rows:
+        return []
+    rich_rows: List[List[Dict[str, str]]] = []
+    for row in rows:
+        r_btns: List[Dict[str, str]] = []
+        for btn in row:
+            b_dict = btn.to_dict() if hasattr(btn, "to_dict") else dict(btn)
+            text = str(b_dict.get("text") or "")
+            if not text:
+                continue
+            item: Dict[str, str] = {"text": text}
+            for k in ("callback_data", "url", "switch_inline_query_current_chat"):
+                if k in b_dict and b_dict[k] is not None:
+                    item[k] = str(b_dict[k])
+                    break
+            r_btns.append(item)
+        if r_btns:
+            rich_rows.append(r_btns)
+    return _make_rich_button_blocks(rich_rows)
 
-    blocks.append({
-        "type": "buttons",
-        "align": "center",
-        "buttons": [
-            {
-                "text": "SEGUICI SU INSTAGRAM",
-                "url": "https://instagram.com/cibounipibot"
-            }
-        ]
-    })
 
-    if is_group:
-        fallback_text = (
-            "*CIBOUNIPI BOT*\n\n"
-            "Per consultare i menù e le informazioni utilizza i comandi e le funzioni inline del bot.\n\n"
-            "> *Comandi disponibili*\n"
-            "> • /start - Messaggio di benvenuto\n"
-            "> • /menu - Menù di oggi\n"
-            "> • /links - Link utili DSU e contatti\n"
-            "> I comandi nei gruppi sono visibili solo a te.\n\n"
-            "> *Funzioni inline*\n"
-            "> • Ricerca piatto: `@cibounipibot p:nome`\n"
-            "> • Menu di oggi: `@cibounipibot` in chat\n"
-            "> • Info e orari: `@cibounipibot i:`\n"
-            "> • Tariffe ISEE: `@cibounipibot t:`"
-        )
-    else:
-        fallback_text = (
-            "*CIBOUNIPI BOT*\n\n"
-            "Per vedere il menù di oggi non ti basta che cliccare su uno dei bottoni presenti in basso.\n\n"
-            "> *Comandi disponibili*\n"
-            "> • /start - Messaggio di benvenuto\n"
-            "> • /menu - Menù di oggi\n"
-            "> • /links - Link utili DSU e contatti\n\n"
-            "> *Funzioni inline*\n"
-            "> • Ricerca piatto: `@cibounipibot p:nome`\n"
-            "> • Menu di oggi: `@cibounipibot` in chat\n"
-            "> • Info e orari: `@cibounipibot i:`\n"
-            "> • Tariffe ISEE: `@cibounipibot t:`"
-        )
-    fallback_markup = InlineKeyboardMarkup([
-        [InlineKeyboardButton("SEGUICI SU INSTAGRAM", url="https://instagram.com/cibounipibot")]
-    ])
-    return blocks, fallback_text, fallback_markup
+def _rich_rows_to_inline_markup(rows: List[List[Dict[str, str]]]) -> InlineKeyboardMarkup:
+    kb_rows: List[List[InlineKeyboardButton]] = []
+    for row in rows:
+        if not row:
+            continue
+        kb_row: List[InlineKeyboardButton] = []
+        for b in row:
+            kw: Dict[str, Any] = {}
+            if "callback_data" in b:
+                kw["callback_data"] = b["callback_data"]
+            elif "url" in b:
+                kw["url"] = b["url"]
+            elif "switch_inline_query_current_chat" in b:
+                kw["switch_inline_query_current_chat"] = b["switch_inline_query_current_chat"]
+            kb_row.append(InlineKeyboardButton(b["text"], **kw))
+        kb_rows.append(kb_row)
+    return InlineKeyboardMarkup(kb_rows)
 
-async def send_welcome_rich_message(bot, chat_id: int, user_id: int = None, is_group: bool = False):
-    """Invia il messaggio di benvenuto come Rich Message (effimero se in gruppo) con fallback standard."""
-    blocks, fallback_text, fallback_markup = build_welcome_rich_message(is_group=is_group)
-    rich_payload = {
-        "chat_id": chat_id,
-        "rich_message": {
-            "blocks": blocks
+
+def _collapse_rich_buttons(blocks: list) -> Optional[list]:
+    btn_blocks = [b for b in blocks if b.get("type") == "buttons"]
+    if len(btn_blocks) <= 1:
+        return None
+    non_btn = [b for b in blocks if b.get("type") != "buttons"]
+    all_btns: List[Dict[str, Any]] = []
+    for b in btn_blocks:
+        all_btns.extend(b.get("buttons") or [])
+    if all_btns:
+        non_btn.append({"type": "buttons", "align": "center", "buttons": all_btns})
+    return non_btn
+
+
+async def send_rich_message_or_fallback(
+    bot,
+    chat_id: int,
+    blocks: list,
+    fallback_text: str,
+    fallback_markup=None,
+    user_id: Optional[int] = None,
+    is_group: bool = False,
+    allow_public_group: bool = False,
+    message_thread_id: Optional[int] = None,
+) -> None:
+    """Invia un Rich Message (supportando topic forum e messaggi effimeri) con fallback sicuro."""
+    if is_group and not user_id and not allow_public_group:
+        logger.warning("Tentativo di invio non effimero in gruppo bloccato (user_id mancante).")
+        return
+
+    has_rich_buttons = any(b.get("type") == "buttons" for b in blocks)
+    tid = int(message_thread_id) if (message_thread_id and int(message_thread_id) > 1) else None
+
+    def _build_rich_payload(
+        b_list: list,
+        include_reply_markup: bool = True,
+        thread_id: Optional[int] = tid,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "chat_id": chat_id,
+            "rich_message": {"blocks": b_list},
         }
-    }
-    if user_id:
-        rich_payload["ephemeral_message_parameters"] = {
-            "receiver_user_id": user_id
-        }
-    try:
-        await bot._post("sendRichMessage", data=rich_payload)
-    except Exception as e:
-        logger.warning(f"Rich welcome message fallito ({e}), invio fallback standard.")
-        send_kwargs = {}
+        if thread_id:
+            payload["message_thread_id"] = thread_id
+        has_btns = any(b.get("type") == "buttons" for b in b_list)
+        if include_reply_markup and not has_btns and fallback_markup:
+            payload["reply_markup"] = (
+                fallback_markup.to_dict() if hasattr(fallback_markup, "to_dict") else fallback_markup
+            )
         if user_id:
-            send_kwargs["api_kwargs"] = {
-                "ephemeral_message_parameters": {
-                    "receiver_user_id": user_id
-                }
-            }
-        try:
-            await bot.send_message(
-                chat_id=chat_id,
-                text=fallback_text,
-                reply_markup=fallback_markup,
-                parse_mode=ParseMode.MARKDOWN,
-                disable_web_page_preview=True,
-                **send_kwargs
-            )
-        except Exception as e2:
-            if is_group and user_id:
-                # Non inviare messaggio pubblico nel gruppo: il bot probabilmente non è admin
-                logger.warning(f"Fallback welcome effimero fallito ({e2}), messaggio non inviato nel gruppo.")
-            else:
-                raise
+            payload["ephemeral_message_parameters"] = {"receiver_user_id": user_id}
+        return payload
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Gestisce il comando /start (effimero e senza bottoni mense se evocato in gruppo)."""
-    chat = update.effective_chat
-    user = update.effective_user
-    is_private = chat.type == "private"
-    is_group = chat.type in ("group", "supergroup")
-    user_id = user.id if (user and is_group) else None
-
-    # In chat privata: mostra lo sticker con la tastiera persistente dei bottoni mense
-    if is_private:
+    async def _try_send_rich(thread_id: Optional[int]) -> Optional[Exception]:
         try:
-            await update.message.reply_sticker(
-                "CAACAgQAAxkBAAIpKGqiv6MPsEBXcmawt0aBHsU3PrmSAAJwHwACOxwRUYGOMtqXij1vPQQ",
-                reply_markup=get_canteen_reply_keyboard()
+            await bot._post(
+                "sendRichMessage",
+                data=_build_rich_payload(blocks, include_reply_markup=True, thread_id=thread_id),
             )
+            return None
         except Exception as e:
-            logger.warning(f"Invio sticker fallito: {e}")
-
-    # Invia il Rich Message di benvenuto (effimero per l'utente se in gruppo, senza bottoni mense)
-    await send_welcome_rich_message(context.bot, chat.id, user_id=user_id, is_group=is_group)
-
-def build_menu_selection_rich_message():
-    """Costruisce il Rich Message per la selezione mensa del comando /menu con tabella di apertura e bottoni."""
-    sorted_canteens = sorted(CANTEENS.items(), key=lambda x: x[1])
-
-    blocks = [
-        {
-            "type": "heading",
-            "size": 1,
-            "text": "SELEZIONA UNA MENSA"
-        },
-        {
-            "type": "paragraph",
-            "text": "Scegli la mensa per visualizzare il menù di oggi:"
-        }
-    ]
-
-    tz = pytz.timezone('Europe/Rome')
-    today_date = datetime.now(tz).date()
-
-    table_cells = [
-        [
-            {"text": "MENSA", "is_header": True, "align": "left"},
-            {"text": "PRANZO", "is_header": True, "align": "center"},
-            {"text": "CENA", "is_header": True, "align": "center"}
-        ]
-    ]
-    for c_id, c_name in sorted_canteens:
-        clean_name = c_name.replace("Mensa ", "")
-        has_l, has_d = get_canteen_meal_availability(c_id, today_date)
-        table_cells.append([
-            {"text": clean_name, "align": "left"},
-            {"text": "Aperta" if has_l else "Chiusa", "align": "center"},
-            {"text": "Aperta" if has_d else "Chiusa", "align": "center"}
-        ])
-
-    blocks.append({
-        "type": "table",
-        "cells": table_cells
-    })
-
-    # Bottone TUTTE e bottoni mense
-    canteen_buttons = [{"text": "TUTTE", "callback_data": "sel_canteen|all"}]
-    for c_id, c_name in sorted_canteens:
-        clean_name = c_name.replace("Mensa ", "").upper()
-        canteen_buttons.append({"text": clean_name, "callback_data": f"sel_canteen|{c_id}"})
-
-    blocks.append({
-        "type": "buttons",
-        "align": "center",
-        "buttons": canteen_buttons
-    })
-
-    fallback_lines = ["*STATO MENSE OGGI*", ""]
-    for c_id, c_name in sorted_canteens:
-        clean_name = c_name.replace("Mensa ", "")
-        has_l, has_d = get_canteen_meal_availability(c_id, today_date)
-        l_str = "Aperta" if has_l else "Chiusa"
-        d_str = "Aperta" if has_d else "Chiusa"
-        fallback_lines.append(f"• *{clean_name}*: Pranzo {l_str} | Cena {d_str}")
-    fallback_lines.append("\n*Seleziona una mensa per vedere il menù:*")
-    fallback_text = "\n".join(fallback_lines)
-    fallback_markup = get_canteen_selection_keyboard()
-    return blocks, fallback_text, fallback_markup
-
-async def send_menu_selection_rich_message(bot, chat_id: int, user_id: int = None, is_group: bool = False):
-    """Invia la selezione mensa come Rich Message (effimero se in gruppo) con fallback standard."""
-    blocks, fallback_text, fallback_markup = build_menu_selection_rich_message()
-    rich_payload = {
-        "chat_id": chat_id,
-        "rich_message": {
-            "blocks": blocks
-        }
-    }
-    if user_id:
-        rich_payload["ephemeral_message_parameters"] = {
-            "receiver_user_id": user_id
-        }
-    try:
-        await bot._post("sendRichMessage", data=rich_payload)
-    except Exception as e:
-        logger.warning(f"Rich menu selection fallito ({e}), invio fallback standard.")
-        send_kwargs = {}
-        if user_id:
-            send_kwargs["api_kwargs"] = {
-                "ephemeral_message_parameters": {
-                    "receiver_user_id": user_id
-                }
-            }
-        try:
-            await bot.send_message(
-                chat_id=chat_id,
-                text=fallback_text,
-                reply_markup=fallback_markup,
-                parse_mode=ParseMode.MARKDOWN,
-                **send_kwargs
-            )
-        except Exception as e2:
-            if is_group and user_id:
-                logger.warning(f"Fallback menu selection effimero fallito ({e2}), messaggio non inviato nel gruppo.")
+            last_err: Exception = e
+            if not has_rich_buttons and fallback_markup:
+                inline_blocks = _inline_markup_to_rich_blocks(fallback_markup)
+                if inline_blocks:
+                    expanded = list(blocks) + inline_blocks
+                    for candidate in (expanded, _collapse_rich_buttons(expanded)):
+                        if not candidate:
+                            continue
+                        try:
+                            await bot._post(
+                                "sendRichMessage",
+                                data=_build_rich_payload(candidate, include_reply_markup=False, thread_id=thread_id),
+                            )
+                            return None
+                        except Exception as e_in:
+                            last_err = e_in
             else:
-                raise
+                collapsed = _collapse_rich_buttons(blocks)
+                if collapsed:
+                    try:
+                        await bot._post(
+                            "sendRichMessage",
+                            data=_build_rich_payload(collapsed, include_reply_markup=False, thread_id=thread_id),
+                        )
+                        return None
+                    except Exception as e_col:
+                        last_err = e_col
+            return last_err
 
-async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Gestisce il comando /menu. Mostra la selezione mensa come Rich Message (effimero se in gruppo)."""
-    chat = update.effective_chat
-    user = update.effective_user
-    is_group = chat.type in ("group", "supergroup")
-    user_id = user.id if (user and is_group) else None
-    await send_menu_selection_rich_message(context.bot, chat.id, user_id=user_id, is_group=is_group)
-
-def build_links_rich_message():
-    """Costruisce il Rich Message per il comando /links diviso tra i nostri canali e i canali DSU."""
-    blocks = [
-        {
-            "type": "heading",
-            "size": 1,
-            "text": "LINK UTILI"
-        },
-        {
-            "type": "heading",
-            "size": 2,
-            "text": "I NOSTRI CANALI"
-        },
-        {
-            "type": "paragraph",
-            "text": [
-                "• ", {"type": "url", "text": "Assistenza Telegram: @doveunipi", "url": "https://t.me/doveunipi"}, "\n",
-                "• ", {"type": "url", "text": "Instagram: @cibounipibot", "url": "https://instagram.com/cibounipibot"}, "\n",
-                "• ", {"type": "url", "text": "Canale aggiornamenti: @mensedsu", "url": "https://t.me/mensedsu"}
-            ]
-        },
-        {
-            "type": "divider"
-        },
-        {
-            "type": "heading",
-            "size": 2,
-            "text": "CANALI DSU TOSCANA"
-        },
-        {
-            "type": "paragraph",
-            "text": [
-                "• ", {"type": "url", "text": "Sito DSU Toscana", "url": "https://www.dsu.toscana.it"}, "\n",
-                "• ", {"type": "url", "text": "Sportello Studente", "url": "https://sportellostudente.dsu.toscana.it/"}, "\n",
-                "• ", {"type": "url", "text": "Instagram DSU", "url": "https://www.instagram.com/dsutoscana/"}, "\n",
-                "• ", {"type": "url", "text": "Facebook DSU", "url": "https://www.facebook.com/dsutoscana"}, "\n",
-                "• ", {"type": "url", "text": "Canale WhatsApp DSU", "url": "https://www.whatsapp.com/channel/0029Vb5mhtEKrWQsuxlBw73k"}, "\n",
-                "• ", {"type": "url", "text": "Canale Telegram DSU", "url": "https://t.me/DSUToscana"}
-            ]
-        }
-    ]
-
-    fallback_text = (
-        "*LINK UTILI*\n\n"
-        "*I NOSTRI CANALI*\n"
-        "• [Assistenza Telegram: @doveunipi](https://t.me/doveunipi)\n"
-        "• [Instagram: @cibounipibot](https://instagram.com/cibounipibot)\n"
-        "• [Canale aggiornamenti](https://t.me/mensedsu)\n\n"
-        "*CANALI DSU TOSCANA*\n"
-        "• [Sito DSU Toscana](https://www.dsu.toscana.it)\n"
-        "• [Sportello Studente](https://sportellostudente.dsu.toscana.it/)\n"
-        "• [Instagram DSU](https://www.instagram.com/dsutoscana/)\n"
-        "• [Facebook DSU](https://www.facebook.com/dsutoscana)\n"
-        "• [Canale WhatsApp DSU](https://www.whatsapp.com/channel/0029Vb5mhtEKrWQsuxlBw73k)\n"
-        "• [Canale Telegram DSU](https://t.me/DSUToscana)"
-    )
-    fallback_markup = None
-    return blocks, fallback_text, fallback_markup
-
-async def send_links_rich_message(bot, chat_id: int, user_id: int = None, is_group: bool = False):
-    """Invia il comando /links come Rich Message (effimero se in gruppo) con fallback standard."""
-    blocks, fallback_text, fallback_markup = build_links_rich_message()
-    rich_payload = {
-        "chat_id": chat_id,
-        "rich_message": {
-            "blocks": blocks
-        }
-    }
-    if user_id:
-        rich_payload["ephemeral_message_parameters"] = {
-            "receiver_user_id": user_id
-        }
-    try:
-        await bot._post("sendRichMessage", data=rich_payload)
-    except Exception as e:
-        logger.warning(f"Rich links message fallito ({e}), invio fallback standard.")
-        send_kwargs = {}
-        if user_id:
-            send_kwargs["api_kwargs"] = {
-                "ephemeral_message_parameters": {
-                    "receiver_user_id": user_id
-                }
-            }
-        try:
-            await bot.send_message(
-                chat_id=chat_id,
-                text=fallback_text,
-                reply_markup=fallback_markup,
-                parse_mode=ParseMode.MARKDOWN,
-                disable_web_page_preview=True,
-                **send_kwargs
-            )
-        except Exception as e2:
-            if is_group and user_id:
-                logger.warning(f"Fallback links effimero fallito ({e2}), messaggio non inviato nel gruppo.")
-            else:
-                raise
-
-async def links_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Gestisce il comando /links. Mostra link utili come Rich Message (effimero se in gruppo)."""
-    chat = update.effective_chat
-    user = update.effective_user
-    is_group = chat.type in ("group", "supergroup")
-    user_id = user.id if (user and is_group) else None
-    await send_links_rich_message(context.bot, chat.id, user_id=user_id, is_group=is_group)
-
-async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Gestisce i cl sui bottoni inline."""
-    query = update.callback_query
-    try:
-        await query.answer()
-    except Exception:
-        pass 
-
-    data = query.data.split("|")
-    action = data[0]
-
-    if action == "rm":
-        # Data format: rm|canteen_id|date_str|meal_type
-        canteen_id = data[1]
-        date_str = data[2]
-        meal_type = data[3]
-        await edit_canteen_rich_message(query, context.bot, canteen_id, date_str, meal_type)
+    last_err = await _try_send_rich(tid)
+    if last_err is None:
         return
-
-    if action == "sel_canteen":
-        # Data format: sel_canteen|canteen_id
-        canteen_id = data[1]
-        
-        if canteen_id == "reset":
-            blocks, fallback_text, fallback_markup = build_menu_selection_rich_message()
-            
-            # Se il messaggio originale contiene "CIBOUNIPI BOT", è il messaggio di start
-            # In questo caso mandiamo un NUOVO messaggio.
-            # Altrimenti (siamo già nel flusso menu), modifichiamo il messaggio esistente.
-            msg_text = query.message.text or ""
-            if "CIBOUNIPI BOT" in msg_text:
-                chat = query.message.chat
-                is_group = chat.type in ("group", "supergroup")
-                rich_payload = {
-                    "chat_id": query.message.chat_id,
-                    "rich_message": {"blocks": blocks}
-                }
-                if is_group:
-                    rich_payload["ephemeral_message_parameters"] = {
-                        "receiver_user_id": query.from_user.id
-                    }
-                try:
-                    await context.bot._post("sendRichMessage", data=rich_payload)
-                except Exception:
-                    send_kwargs = {}
-                    if is_group:
-                        send_kwargs["api_kwargs"] = {
-                            "ephemeral_message_parameters": {
-                                "receiver_user_id": query.from_user.id
-                            }
-                        }
-                    await context.bot.send_message(chat_id=query.message.chat_id, text=fallback_text, reply_markup=fallback_markup, parse_mode=ParseMode.MARKDOWN, **send_kwargs)
-            else:
-                try:
-                    await safe_edit_message(context.bot, query, rich_blocks=blocks)
-                except Exception:
-                    await safe_edit_message(context.bot, query, text=fallback_text, reply_markup=fallback_markup, parse_mode=ParseMode.MARKDOWN)
+    if tid and "thread" in str(last_err).lower():
+        retry_err = await _try_send_rich(None)
+        if retry_err is None:
             return
-            
-        # Selezionata una mensa, mostra il menù di oggi come Rich Message
-        tz = pytz.timezone('Europe/Rome')
-        now = datetime.now(tz)
-        current_date = now.strftime("%Y-%m-%d")
-        meal_type = "Cena" if now.time() >= time(15, 0) else "Pranzo"
-        await edit_canteen_rich_message(query, context.bot, canteen_id, current_date, meal_type)
-        return
+        last_err = retry_err
 
-    if action in ("upd", "upd_rm"):
-        dish_name = data[1]
-        await edit_dish_rich_message(query, context.bot, dish_name)
-        return
+    logger.warning(f"sendRichMessage fallito ({last_err}), invio fallback standard.")
+    send_kwargs: Dict[str, Any] = {}
+    if tid:
+        send_kwargs["message_thread_id"] = tid
+    if user_id:
+        send_kwargs["api_kwargs"] = {
+            "ephemeral_message_parameters": {"receiver_user_id": user_id}
+        }
+    try:
+        await bot.send_message(
+            chat_id=chat_id,
+            text=fallback_text,
+            reply_markup=fallback_markup,
+            parse_mode=ParseMode.MARKDOWN,
+            disable_web_page_preview=True,
+            **send_kwargs,
+        )
+    except Exception as e2:
+        if tid and "thread" in str(e2).lower():
+            send_kwargs.pop("message_thread_id", None)
+            try:
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text=fallback_text,
+                    reply_markup=fallback_markup,
+                    parse_mode=ParseMode.MARKDOWN,
+                    disable_web_page_preview=True,
+                    **send_kwargs,
+                )
+                return
+            except Exception as e3:
+                e2 = e3
+        if is_group and user_id:
+            logger.warning(f"Fallback effimero fallito ({e2}), messaggio non inviato nel gruppo.")
+        else:
+            raise
 
-def get_canteen_reply_keyboard():
-    """Tastiera persistente con i bottoni per ogni mensa (MARTIRI, BETTI, CAMMEO)."""
-    buttons = []
-    row = []
-    sorted_canteens = sorted(CANTEENS.items(), key=lambda x: x[1])
-    for c_id, c_name in sorted_canteens:
+
+async def safe_edit_message(
+    bot,
+    query,
+    text: Optional[str] = None,
+    rich_blocks: Optional[list] = None,
+    reply_markup=None,
+    parse_mode=ParseMode.MARKDOWN,
+) -> None:
+    """Modifica un messaggio Telegram supportando messaggi effimeri nei gruppi, inline o standard."""
+
+    def is_not_modified(err: Exception) -> bool:
+        return "message is not modified" in str(err).lower()
+
+    is_group = bool(query.message and query.message.chat.type in ("group", "supergroup"))
+    eph_id = _get_ephemeral_id(query.message) if query.message else None
+    has_rich_buttons = any(b.get("type") == "buttons" for b in rich_blocks) if rich_blocks else False
+
+    async def _post_rich_edit(endpoint: str, base_payload: Dict[str, Any]) -> None:
+        try:
+            await bot._post(endpoint, data=base_payload)
+        except Exception as err:
+            if is_not_modified(err):
+                return
+            if not has_rich_buttons and reply_markup and rich_blocks is not None:
+                inline_blocks = _inline_markup_to_rich_blocks(reply_markup)
+                if inline_blocks:
+                    expanded = list(rich_blocks) + inline_blocks
+                    for candidate in (expanded, _collapse_rich_buttons(expanded)):
+                        if not candidate:
+                            continue
+                        try:
+                            retry_p = dict(base_payload)
+                            retry_p["rich_message"] = {"blocks": candidate}
+                            retry_p["reply_markup"] = {"inline_keyboard": []}
+                            await bot._post(endpoint, data=retry_p)
+                            return
+                        except Exception as e_in:
+                            if is_not_modified(e_in):
+                                return
+            collapsed = _collapse_rich_buttons(rich_blocks or [])
+            if collapsed:
+                retry_payload = dict(base_payload)
+                retry_payload["rich_message"] = {"blocks": collapsed}
+                await bot._post(endpoint, data=retry_payload)
+                return
+            raise
+
+    if rich_blocks is not None:
+        if query.inline_message_id:
+            try:
+                rich_payload: Dict[str, Any] = {
+                    "inline_message_id": query.inline_message_id,
+                    "rich_message": {"blocks": rich_blocks},
+                }
+                if has_rich_buttons:
+                    rich_payload["reply_markup"] = {"inline_keyboard": []}
+                elif reply_markup:
+                    rich_payload["reply_markup"] = (
+                        reply_markup.to_dict() if hasattr(reply_markup, "to_dict") else reply_markup
+                    )
+                await _post_rich_edit("editMessageText", rich_payload)
+                return
+            except Exception as e:
+                if is_not_modified(e):
+                    return
+                logger.warning(f"editMessageText rich inline fallito ({e}), tento fallback standard.")
+        elif query.message:
+            chat_id = query.message.chat_id
+            msg_id = query.message.message_id
+            if is_group and eph_id:
+                eph_payload: Dict[str, Any] = {
+                    "chat_id": chat_id,
+                    "receiver_user_id": query.from_user.id,
+                    "ephemeral_message_id": eph_id,
+                    "rich_message": {"blocks": rich_blocks},
+                }
+                if has_rich_buttons:
+                    eph_payload["reply_markup"] = {"inline_keyboard": []}
+                elif reply_markup:
+                    eph_payload["reply_markup"] = (
+                        reply_markup.to_dict() if hasattr(reply_markup, "to_dict") else reply_markup
+                    )
+                try:
+                    await _post_rich_edit("editEphemeralMessageText", eph_payload)
+                    return
+                except Exception as e:
+                    if is_not_modified(e):
+                        return
+                    logger.warning(f"editEphemeralMessageText rich fallito ({e}), tento fallback effimero testuale.")
+                    if text:
+                        try:
+                            eph_fb_payload: Dict[str, Any] = {
+                                "chat_id": chat_id,
+                                "receiver_user_id": query.from_user.id,
+                                "ephemeral_message_id": eph_id,
+                                "text": text,
+                                "parse_mode": parse_mode,
+                                "disable_web_page_preview": True,
+                            }
+                            if reply_markup:
+                                eph_fb_payload["reply_markup"] = (
+                                    reply_markup.to_dict() if hasattr(reply_markup, "to_dict") else reply_markup
+                                )
+                            await bot._post("editEphemeralMessageText", data=eph_fb_payload)
+                        except Exception as e_eph:
+                            if not is_not_modified(e_eph):
+                                logger.warning(f"Fallback editEphemeralMessageText fallito ({e_eph}).")
+                    return
+
+            rich_payload = {
+                "chat_id": chat_id,
+                "message_id": msg_id,
+                "rich_message": {"blocks": rich_blocks},
+            }
+            if has_rich_buttons:
+                rich_payload["reply_markup"] = {"inline_keyboard": []}
+            elif reply_markup:
+                rich_payload["reply_markup"] = (
+                    reply_markup.to_dict() if hasattr(reply_markup, "to_dict") else reply_markup
+                )
+            try:
+                await _post_rich_edit("editMessageText", rich_payload)
+                return
+            except Exception as e:
+                if is_not_modified(e):
+                    return
+                logger.warning(f"editMessageText rich fallito ({e}), tento fallback standard.")
+
+    try:
+        if query.inline_message_id:
+            if text:
+                await query.edit_message_text(
+                    text=text,
+                    reply_markup=reply_markup,
+                    parse_mode=parse_mode,
+                    disable_web_page_preview=True,
+                )
+            elif reply_markup:
+                await query.edit_message_reply_markup(reply_markup=reply_markup)
+        elif query.message:
+            if is_group and eph_id and text:
+                try:
+                    eph_fb_payload = {
+                        "chat_id": query.message.chat_id,
+                        "receiver_user_id": query.from_user.id,
+                        "ephemeral_message_id": eph_id,
+                        "text": text,
+                        "parse_mode": parse_mode,
+                        "disable_web_page_preview": True,
+                    }
+                    if reply_markup:
+                        eph_fb_payload["reply_markup"] = (
+                            reply_markup.to_dict() if hasattr(reply_markup, "to_dict") else reply_markup
+                        )
+                    await bot._post("editEphemeralMessageText", data=eph_fb_payload)
+                    return
+                except Exception as e_eph:
+                    if is_not_modified(e_eph):
+                        return
+                    logger.warning(f"Fallback editEphemeralMessageText fallito ({e_eph}).")
+                    return
+            if text:
+                await query.edit_message_text(
+                    text=text,
+                    reply_markup=reply_markup,
+                    parse_mode=parse_mode,
+                    disable_web_page_preview=True,
+                )
+            elif reply_markup:
+                await query.edit_message_reply_markup(reply_markup=reply_markup)
+    except Exception as e:
+        if not is_not_modified(e):
+            logger.warning(f"Fallback edit message fallito: {e}")
+
+
+# ==============================================================================
+# 5. UI BUILDERS (FUNZIONI PURE -> (blocks, fallback_text, fallback_markup))
+# ==============================================================================
+
+def _rich_list_block(items: List[str]) -> Dict[str, Any]:
+    """Rende un elenco puntato come paragraph multi-riga (identico a esami-unipi, evita bug di rendering dei blocchi list nei client Telegram)."""
+    return {
+        "type": "paragraph",
+        "text": "\n".join(f"• {item}" for item in items),
+    }
+
+
+def get_canteen_reply_keyboard() -> ReplyKeyboardMarkup:
+    """Tastiera persistente con i bottoni per ogni mensa (max 3 colonne per riga, UPPERCASE)."""
+    buttons: List[List[KeyboardButton]] = []
+    row: List[KeyboardButton] = []
+    for _, c_name in sorted(CANTEENS.items(), key=lambda x: x[1]):
         clean = c_name.replace("Mensa ", "").upper()
         row.append(KeyboardButton(clean))
         if len(row) == 3:
@@ -2060,83 +1359,293 @@ def get_canteen_reply_keyboard():
         buttons.append(row)
     return ReplyKeyboardMarkup(buttons, resize_keyboard=True, is_persistent=True)
 
-def build_canteen_rich_message(canteen_id: str, date_str: str, meal_type: str):
-    """Costruisce la struttura per Telegram Bot API 10.3 (Rich Message con bottoni integrati) e i fallback."""
-    is_all = (canteen_id == "all")
-    if is_all:
-        canteen_name = "TUTTE"
-        header_title = "TUTTE LE MENSE"
-    else:
-        canteen_name = CANTEENS.get(canteen_id, canteen_id.capitalize())
-        clean_canteen = canteen_name.replace("Mensa ", "").upper()
-        header_title = f"MENSA {clean_canteen}"
 
-    meal_type_clean = meal_type.capitalize()
-    
-    # Formattazione data leggibile
-    date_pretty = date_str
+def get_canteen_selection_keyboard(lang: str = DEFAULT_LANG) -> InlineKeyboardMarkup:
+    """Tastiera inline per selezionare la mensa."""
+    buttons: List[List[InlineKeyboardButton]] = [
+        [InlineKeyboardButton(t("common.all_canteens", lang), callback_data="sel_canteen|all")]
+    ]
+    for c_id, c_name in sorted(CANTEENS.items(), key=lambda x: x[1]):
+        clean_name = c_name.replace("Mensa ", "").upper()
+        buttons.append([InlineKeyboardButton(clean_name, callback_data=f"sel_canteen|{c_id}")])
+    return InlineKeyboardMarkup(buttons)
+
+
+def build_welcome_rich_message(
+    is_group: bool = False,
+    lang: str = DEFAULT_LANG,
+) -> Tuple[list, str, InlineKeyboardMarkup]:
+    """Costruisce il Rich Message di benvenuto localizzato e il fallback Markdown (cachato per lingua)."""
+    lang_norm = resolve_lang(lang)
+    cache_key = ("welcome", _DATA_VERSION, bool(is_group), lang_norm)
+    cached = _ui_cache_get(cache_key)
+    if cached is not None:
+        return cached  # type: ignore[return-value]
+    intro_text = t("welcome.intro_group" if is_group else "welcome.intro_private", lang_norm)
+
+    cmd_items = [
+        t("welcome.cmd_start", lang_norm),
+        t("welcome.cmd_menu", lang_norm),
+        t("welcome.cmd_settings", lang_norm),
+        t("welcome.cmd_links", lang_norm),
+    ]
+    cmd_blocks: list = [_rich_list_block(cmd_items)]
+    if is_group:
+        cmd_blocks.append({"type": "paragraph", "text": t("welcome.group_commands_note", lang_norm)})
+
+    inline_items = [
+        t("welcome.inline_today", lang_norm, bot_username=BOT_USERNAME),
+        t("welcome.inline_dish", lang_norm, bot_username=BOT_USERNAME),
+        t("welcome.inline_info", lang_norm, bot_username=BOT_USERNAME),
+        t("welcome.inline_rates", lang_norm, bot_username=BOT_USERNAME),
+    ]
+
+    btn_rows = [[{"text": t("btn.follow_ig", lang_norm), "url": INSTAGRAM_URL}]]
+
+    blocks = [
+        {"type": "heading", "size": 1, "text": BOT_DISPLAY_NAME},
+        {"type": "paragraph", "text": intro_text},
+        {"type": "details", "summary": t("welcome.commands_summary", lang_norm), "blocks": cmd_blocks},
+        {"type": "details", "summary": t("welcome.inline_summary", lang_norm), "blocks": [_rich_list_block(inline_items)]},
+    ]
+    blocks.extend(_make_rich_button_blocks(btn_rows))
+
+    fb_lines = [
+        f"*{BOT_DISPLAY_NAME}*",
+        "",
+        intro_text,
+        "",
+        f"> *{t('welcome.commands_summary', lang_norm)}*",
+    ]
+    fb_lines.extend(f"> • {item}" for item in cmd_items)
+    if is_group:
+        fb_lines.append(f"> {t('welcome.group_commands_note', lang_norm)}")
+    fb_lines.append("")
+    fb_lines.append(f"> *{t('welcome.inline_summary', lang_norm)}*")
+    fb_lines.extend(f"> • `{item}`" for item in inline_items)
+
+    return _ui_cache_set(cache_key, (blocks, "\n".join(fb_lines), _rich_rows_to_inline_markup(btn_rows)))  # type: ignore[return-value]
+
+
+def build_menu_selection_rich_message(
+    lang: str = DEFAULT_LANG,
+    today_date=None,
+) -> Tuple[list, str, InlineKeyboardMarkup]:
+    """Costruisce il Rich Message per /menu con tabella di apertura e bottoni (cachato per data/versione)."""
+    lang_norm = resolve_lang(lang)
+    ref_date = today_date or now_rome().date()
+    cache_key = ("menu_sel", _DATA_VERSION, ref_date.isoformat(), lang_norm)
+    cached = _ui_cache_get(cache_key)
+    if cached is not None:
+        return cached  # type: ignore[return-value]
+    sorted_canteens = sorted(CANTEENS.items(), key=lambda x: x[1])
+
+    table_cells: List[List[Dict[str, Any]]] = [[
+        {"text": t("common.col_canteen", lang_norm), "is_header": True, "align": "left"},
+        {"text": t("common.col_lunch", lang_norm), "is_header": True, "align": "center"},
+        {"text": t("common.col_dinner", lang_norm), "is_header": True, "align": "center"},
+    ]]
+    fb_rows = [f"*{t('menu.fb_status_title', lang_norm)}*", ""]
+    canteen_buttons: List[Dict[str, str]] = [
+        {"text": t("common.all_canteens", lang_norm), "callback_data": "sel_canteen|all"}
+    ]
+
+    for c_id, c_name in sorted_canteens:
+        clean_name = c_name.replace("Mensa ", "")
+        has_l, has_d = get_canteen_meal_availability(c_id, ref_date)
+        l_str = t("common.open" if has_l else "common.closed", lang_norm)
+        d_str = t("common.open" if has_d else "common.closed", lang_norm)
+        table_cells.append([
+            {"text": clean_name, "align": "left"},
+            {"text": l_str, "align": "center"},
+            {"text": d_str, "align": "center"},
+        ])
+        canteen_buttons.append({"text": clean_name.upper(), "callback_data": f"sel_canteen|{c_id}"})
+        fb_rows.append(t("menu.fb_status_row", lang_norm, name=clean_name, lunch=l_str, dinner=d_str))
+
+    fb_rows.append("")
+    fb_rows.append(f"*{t('menu.fb_select_prompt', lang_norm)}*")
+
+    blocks = [
+        {"type": "heading", "size": 1, "text": t("menu.select_title", lang_norm)},
+        {"type": "paragraph", "text": t("menu.select_intro", lang_norm)},
+        {"type": "table", "cells": table_cells},
+        {"type": "buttons", "align": "center", "buttons": canteen_buttons},
+    ]
+    return _ui_cache_set(cache_key, (blocks, "\n".join(fb_rows), get_canteen_selection_keyboard(lang_norm)))  # type: ignore[return-value]
+
+
+def _get_active_canteens(meal_menu: Dict[str, Any]) -> set:
+    """Restituisce l'insieme dei nomi mensa effettivamente presenti nel pasto indicato."""
+    active: set = set()
+    for dishes in meal_menu.values():
+        if isinstance(dishes, list):
+            for dish in dishes:
+                if isinstance(dish, dict):
+                    active.update(dish.get("available_at", []))
+    return active
+
+
+def _format_menu_fallback_text(
+    date_str: str,
+    meal_type: str,
+    canteen_id: str,
+    lang: str = DEFAULT_LANG,
+) -> str:
+    """Costruisce il fallback Markdown del menù senza emoji né kaomoji."""
+    lang_norm = resolve_lang(lang)
+    is_all = canteen_id == "all"
+    canteen_name = "TUTTE" if is_all else CANTEENS.get(canteen_id, smart_title(canteen_id))
+    header_name = (
+        t("common.all_canteens_title", lang_norm)
+        if is_all
+        else t("common.canteen_prefix", lang_norm, name=canteen_name.replace("Mensa ", "").upper())
+    )
     try:
         dt = datetime.strptime(date_str, "%Y-%m-%d")
-        date_pretty = format_date_it(dt)
+        date_pretty = format_date_label(dt, lang_norm)
     except Exception:
-        pass
+        date_pretty = date_str
 
-    # Calcolo stato ferie/festività
+    meal_label = localize_meal_type(meal_type, lang_norm)
+    header = f"*{_escape_md(header_name)}*\n_{_escape_md(date_pretty)} | {_escape_md(meal_label.upper())}_\n\n"
+
+    day_menu = MENU.get(date_str)
+    if not isinstance(day_menu, dict):
+        return f"{header}{t('menu.no_data_date', lang_norm)}"
+
+    meal_menu = day_menu.get(meal_type.capitalize())
+    if not isinstance(meal_menu, dict) or not meal_menu:
+        return f"{header}{t('menu.no_data_meal', lang_norm, meal=meal_label.lower())}"
+
+    if not is_all:
+        try:
+            date_obj = datetime.strptime(date_str, "%Y-%m-%d").date()
+            status = get_holiday_status(canteen_id, date_obj)
+            if (
+                status == "closed"
+                or (status == "lunch_only" and meal_type.lower() == "cena")
+                or (status == "dinner_only" and meal_type.lower() == "pranzo")
+            ):
+                return f"{header}{t('menu.closed_holiday_msg', lang_norm)}"
+        except Exception:
+            pass
+
+    active_canteens = _get_active_canteens(meal_menu) if is_all else set()
+
+    lines = [header.rstrip(), ""]
+    has_dishes = False
+    cat_order = ["Salati", "Primi Piatti", "Secondi Piatti", "Contorni", "Insalatone"]
+    all_cats = cat_order + [c for c in meal_menu.keys() if c not in cat_order]
+
+    for category in all_cats:
+        dishes = meal_menu.get(category)
+        if not isinstance(dishes, list) or not dishes:
+            continue
+        filtered = []
+        for dish in dishes:
+            if isinstance(dish, dict):
+                avail = dish.get("available_at", [])
+                if is_all or not avail or canteen_name in avail:
+                    filtered.append(dish)
+            else:
+                filtered.append(dish)
+        if not filtered:
+            continue
+        has_dishes = True
+        lines.append(f"*{_escape_md(localize_course_name(category, lang_norm).upper())}*")
+        for dish in filtered:
+            if isinstance(dish, dict):
+                raw_name = str(dish.get("name") or "").strip().capitalize()
+                name = _escape_md(raw_name)
+                link = dish.get("link")
+                suffix = ""
+                if is_all:
+                    avail = dish.get("available_at", [])
+                    if avail and set(avail) != active_canteens and len(active_canteens) > 1:
+                        short_canteens = ", ".join(c.replace("Mensa ", "") for c in avail)
+                        suffix = f" ({_escape_md(t('common.only_in', lang_norm, canteens=short_canteens))})"
+                lines.append(f"- [{name}]({link}){suffix}" if link else f"- {name}{suffix}")
+            else:
+                lines.append(f"- {_escape_md(str(dish).strip().capitalize())}")
+        lines.append("")
+
+    if not has_dishes:
+        key = "menu.no_dishes_date" if is_all else "menu.no_dishes_canteen"
+        return f"{header}{t(key, lang_norm)}"
+
+    lines.append(t("menu.bon_appetit", lang_norm))
+    return "\n".join(lines)
+
+
+def build_canteen_rich_message(
+    canteen_id: str,
+    date_str: str,
+    meal_type: str,
+    lang: str = DEFAULT_LANG,
+    today_date=None,
+) -> Tuple[list, str, InlineKeyboardMarkup]:
+    """Costruisce il Rich Message del menù di una mensa (o TUTTE) cachato per versione/data/pasto/lingua."""
+    lang_norm = resolve_lang(lang)
+    ref_today = today_date or now_rome().date()
+    meal_type_clean = meal_type.capitalize()
+    cache_key = ("menu", _DATA_VERSION, canteen_id, date_str, meal_type_clean, ref_today.isoformat(), lang_norm)
+    cached = _ui_cache_get(cache_key)
+    if cached is not None:
+        return cached  # type: ignore[return-value]
+
+    is_all = canteen_id == "all"
+    canteen_name = "TUTTE" if is_all else CANTEENS.get(canteen_id, smart_title(canteen_id))
+    header_title = (
+        t("common.all_canteens_title", lang_norm)
+        if is_all
+        else t("common.canteen_prefix", lang_norm, name=canteen_name.replace("Mensa ", "").upper())
+    )
+
+    meal_label = localize_meal_type(meal_type_clean, lang_norm)
+
+    try:
+        dt = datetime.strptime(date_str, "%Y-%m-%d")
+        date_pretty = format_date_label(dt, lang_norm)
+    except Exception:
+        date_pretty = date_str
+
     is_closed = False
     if not is_all:
         try:
             date_obj = datetime.strptime(date_str, "%Y-%m-%d").date()
-            holiday_status = get_holiday_status(canteen_id, date_obj)
-            if holiday_status == "closed":
-                is_closed = True
-            elif holiday_status == "lunch_only" and meal_type_clean.lower() == "cena":
-                is_closed = True
-            elif holiday_status == "dinner_only" and meal_type_clean.lower() == "pranzo":
+            status = get_holiday_status(canteen_id, date_obj)
+            if (
+                status == "closed"
+                or (status == "lunch_only" and meal_type_clean.lower() == "cena")
+                or (status == "dinner_only" and meal_type_clean.lower() == "pranzo")
+            ):
                 is_closed = True
         except Exception:
             pass
 
-    blocks = []
-    # 1. Intestazione (Heading) - Nessuna emoji
-    blocks.append({
-        "type": "heading",
-        "size": 1,
-        "text": header_title
-    })
-    
-    # 2. Informazioni data e pasto - Nessuna emoji
-    blocks.append({
-        "type": "paragraph",
-        "text": f"{date_pretty} • {meal_type_clean.upper()}"
-    })
-    
-    # 3. Separatore
-    blocks.append({
-        "type": "divider"
-    })
+    blocks: list = [
+        {"type": "heading", "size": 1, "text": header_title},
+        {"type": "paragraph", "text": f"{date_pretty} | {meal_label.upper()}"},
+        {"type": "divider"},
+    ]
 
-    # 4. Contenuto menù
     day_menu = MENU.get(date_str)
-    meal_menu = day_menu.get(meal_type_clean) if day_menu else None
+    meal_menu = day_menu.get(meal_type_clean) if isinstance(day_menu, dict) else None
 
     if is_closed:
-        blocks.append({
-            "type": "paragraph",
-            "text": "Mensa chiusa per ferie o festività in questo pasto."
-        })
-    elif not day_menu or not meal_menu:
-        blocks.append({
-            "type": "paragraph",
-            "text": "Nessun piatto disponibile per questa data."
-        })
+        blocks.append({"type": "paragraph", "text": t("menu.closed_holiday_msg", lang_norm)})
+    elif not isinstance(day_menu, dict) or not isinstance(meal_menu, dict) or not meal_menu:
+        blocks.append({"type": "paragraph", "text": t("menu.no_data_date", lang_norm)})
     else:
         has_any_dish = False
+        active_canteens = _get_active_canteens(meal_menu) if is_all else set()
         cat_order = ["Salati", "Primi Piatti", "Secondi Piatti", "Contorni", "Insalatone"]
         all_cats = cat_order + [c for c in meal_menu.keys() if c not in cat_order]
-        
+
         for cat in all_cats:
-            dishes = meal_menu.get(cat, [])
-            if not dishes:
+            dishes = meal_menu.get(cat)
+            if not isinstance(dishes, list) or not dishes:
                 continue
             filtered = []
             for d in dishes:
@@ -2146,169 +1655,854 @@ def build_canteen_rich_message(canteen_id: str, date_str: str, meal_type: str):
                         filtered.append(d)
                 else:
                     filtered.append(d)
-            
-            if filtered:
-                has_any_dish = True
-                clean_cat = cat.upper().replace(" PIATTI", "")
-                blocks.append({
-                    "type": "heading",
-                    "size": 2,
-                    "text": clean_cat
-                })
-                dish_elements = []
-                for i, d in enumerate(filtered):
-                    if i > 0:
+            if not filtered:
+                continue
+
+            has_any_dish = True
+            blocks.append({
+                "type": "heading",
+                "size": 2,
+                "text": localize_course_name(cat, lang_norm).upper(),
+            })
+
+            has_links = any(isinstance(d, dict) and d.get("link") for d in filtered)
+            if has_links:
+                dish_elements: List[Any] = []
+                for idx, d in enumerate(filtered):
+                    if idx > 0:
                         dish_elements.append("\n")
-                    dish_elements.append("• ")
                     if isinstance(d, dict):
-                        d_name = d.get("name", "").strip().capitalize()
+                        d_name = str(d.get("name") or "").strip().capitalize()
                         if is_all:
                             avail = d.get("available_at", [])
-                            if avail and len(avail) < len(CANTEENS):
-                                short = [c.replace("Mensa ", "") for c in avail]
-                                d_name += f" (Solo {', '.join(short)})"
+                            if avail and set(avail) != active_canteens and len(active_canteens) > 1:
+                                short = ", ".join(c.replace("Mensa ", "") for c in avail)
+                                d_name += f" ({t('common.only_in', lang_norm, canteens=short)})"
                         d_link = d.get("link")
                         if d_link:
-                            dish_elements.append({
-                                "type": "url",
-                                "text": d_name,
-                                "url": d_link
-                            })
+                            dish_elements.append({"type": "url", "text": d_name, "url": d_link})
                         else:
                             dish_elements.append(d_name)
                     else:
-                        dish_elements.append(d.strip().capitalize())
-                blocks.append({
-                    "type": "paragraph",
-                    "text": dish_elements
-                })
+                        dish_elements.append(str(d).strip().capitalize())
+                blocks.append({"type": "paragraph", "text": dish_elements})
+            else:
+                list_items: List[str] = []
+                for d in filtered:
+                    if isinstance(d, dict):
+                        d_name = str(d.get("name") or "").strip().capitalize()
+                        if is_all:
+                            avail = d.get("available_at", [])
+                            if avail and set(avail) != active_canteens and len(active_canteens) > 1:
+                                short = ", ".join(c.replace("Mensa ", "") for c in avail)
+                                d_name += f" ({t('common.only_in', lang_norm, canteens=short)})"
+                        list_items.append(d_name)
+                    else:
+                        list_items.append(str(d).strip().capitalize())
+                blocks.append(_rich_list_block(list_items))
 
         if not has_any_dish:
-            blocks.append({
-                "type": "paragraph",
-                "text": "Nessun piatto disponibile per questa mensa." if not is_all else "Nessun piatto disponibile per questa data."
-            })
+            key = "menu.no_dishes_date" if is_all else "menu.no_dishes_canteen"
+            blocks.append({"type": "paragraph", "text": t(key, lang_norm)})
 
-    # 5. Bottoni integrati nel messaggio ricco (API 10.3): solo cambio pasto e domani/oggi
-    tz = pytz.timezone('Europe/Rome')
-    today_date = datetime.now(tz).date()
     try:
         current_date = datetime.strptime(date_str, "%Y-%m-%d").date()
     except Exception:
-        current_date = today_date
+        current_date = ref_today
 
-    tomorrow_date = today_date + timedelta(days=1)
-    today_str = today_date.strftime("%Y-%m-%d")
-    tomorrow_str = tomorrow_date.strftime("%Y-%m-%d")
+    tomorrow_date = ref_today + timedelta(days=1)
     other_meal = "Cena" if meal_type_clean.lower() == "pranzo" else "Pranzo"
-    target_date_str = tomorrow_str if current_date == today_date else today_str
-    target_date_label = "DOMANI" if current_date == today_date else "OGGI"
+    other_meal_label = t("btn.dinner" if other_meal == "Cena" else "btn.lunch", lang_norm)
+    target_date_str = tomorrow_date.strftime("%Y-%m-%d") if current_date == ref_today else ref_today.strftime("%Y-%m-%d")
+    target_date_label = t("btn.tomorrow" if current_date == ref_today else "btn.today", lang_norm)
 
-    buttons_row = [
-        {
-            "text": other_meal.upper(),
-            "callback_data": f"rm|{canteen_id}|{date_str}|{other_meal}"
-        },
-        {
-            "text": target_date_label,
-            "callback_data": f"rm|{canteen_id}|{target_date_str}|{meal_type_clean}"
-        },
-        {
-            "text": "‹ MENSE",
-            "callback_data": "sel_canteen|reset"
-        }
-    ]
+    btn_rows = [[
+        {"text": other_meal_label, "callback_data": f"rm|{canteen_id}|{date_str}|{other_meal}"},
+        {"text": target_date_label, "callback_data": f"rm|{canteen_id}|{target_date_str}|{meal_type_clean}"},
+        {"text": t("btn.canteens_back", lang_norm), "callback_data": "sel_canteen|reset"},
+    ]]
+    blocks.extend(_make_rich_button_blocks(btn_rows))
 
-    blocks.append({
-        "type": "buttons",
-        "align": "center",
-        "buttons": buttons_row
-    })
+    fallback_text = _format_menu_fallback_text(date_str, meal_type_clean, canteen_id, lang_norm)
+    return _ui_cache_set(cache_key, (blocks, fallback_text, _rich_rows_to_inline_markup(btn_rows)))  # type: ignore[return-value]
 
-    # Fallback tradizionale per client o server senza supporto API 10.3
-    fallback_text = get_menu_text(date_str, meal_type_clean, canteen_name)
-    fb_row = [
-        InlineKeyboardButton(other_meal.upper(), callback_data=f"rm|{canteen_id}|{date_str}|{other_meal}"),
-        InlineKeyboardButton(target_date_label, callback_data=f"rm|{canteen_id}|{target_date_str}|{meal_type_clean}"),
-        InlineKeyboardButton("‹ MENSE", callback_data="sel_canteen|reset")
-    ]
-    fallback_markup = InlineKeyboardMarkup([fb_row])
 
-    return blocks, fallback_text, fallback_markup
+def build_dish_rich_message(
+    dish_name: str,
+    lang: str = DEFAULT_LANG,
+    today_date=None,
+    dish_details: Optional[Dict[str, Any]] = None,
+    dish_id: Optional[Any] = None,
+) -> Tuple[list, str, InlineKeyboardMarkup]:
+    """Costruisce il Rich Message con tabella programmazione e sezione espandibile ingredienti."""
+    lang_norm = resolve_lang(lang)
+    target_clean = dish_name.strip().upper()
+    occurrences = collect_dish_occurrences(target_clean, today_date=today_date)
 
-async def send_canteen_rich_message(bot, chat_id: int, canteen_id: str, date_str: str, meal_type: str, user_id: int = None, is_group: bool = False):
-    """Invia il menù come Rich Message (Bot API 10.3) con fallback a messaggio standard (supporta messaggi effimeri nei gruppi)."""
-    blocks, fallback_text, fallback_markup = build_canteen_rich_message(canteen_id, date_str, meal_type)
-    rich_payload = {
-        "chat_id": chat_id,
-        "rich_message": {
-            "blocks": blocks
-        }
-    }
-    if is_group and user_id:
-        rich_payload["ephemeral_message_parameters"] = {
-            "receiver_user_id": user_id
-        }
-    try:
-        await bot._post("sendRichMessage", data=rich_payload)
-    except Exception as e:
-        logger.warning(f"Rich message send fallito ({e}), invio messaggio standard di fallback.")
-        send_kwargs = {}
-        if is_group and user_id:
-            send_kwargs["api_kwargs"] = {
-                "ephemeral_message_parameters": {
-                    "receiver_user_id": user_id
-                }
-            }
-        try:
-            await bot.send_message(
-                chat_id=chat_id,
-                text=fallback_text,
-                reply_markup=fallback_markup,
-                parse_mode=ParseMode.MARKDOWN,
-                disable_web_page_preview=True,
-                **send_kwargs
-            )
-        except Exception as e2:
-            if is_group and user_id:
-                logger.warning(f"Fallback menù effimero fallito ({e2}), messaggio non inviato nel gruppo.")
+    blocks: list = [{"type": "heading", "size": 1, "text": target_clean}]
+    fb_lines = [f"*{_escape_md(target_clean)}*", ""]
+
+    if not occurrences:
+        msg = t("dish.no_occurrences", lang_norm)
+        blocks.append({"type": "paragraph", "text": msg})
+        fb_lines.append(msg)
+    else:
+        blocks.append({"type": "paragraph", "text": t("dish.schedule_intro", lang_norm)})
+        table_rows: List[List[Dict[str, Any]]] = [[
+            {"text": t("common.col_date", lang_norm), "is_header": True, "align": "left"},
+            {"text": t("common.col_meal", lang_norm), "is_header": True, "align": "center"},
+            {"text": t("common.col_canteens", lang_norm), "is_header": True, "align": "left"},
+        ]]
+        fb_table: List[str] = []
+        day_suffix = t("common.day_short_suffix", lang_norm)
+
+        max_rich = 40
+        for occ in occurrences[:max_rich]:
+            d = occ["date"]
+            wd, month_name = format_weekday_month(d, lang_norm)
+            diff = occ["diff"]
+            if diff == 0:
+                date_label = f"{t('common.today', lang_norm)} ({d.day} {month_name})"
+            elif diff == 1:
+                date_label = f"{t('common.tomorrow', lang_norm)} ({d.day} {month_name})"
             else:
-                raise
+                date_label = f"{wd} {d.day} {month_name} ({diff}{day_suffix})"
 
-async def edit_canteen_rich_message(query, bot, canteen_id: str, date_str: str, meal_type: str):
-    """Aggiorna un Rich Message esistente (Bot API 10.3) con fallback a modifica standard."""
-    blocks, fallback_text, fallback_markup = build_canteen_rich_message(canteen_id, date_str, meal_type)
+            meal_label = localize_meal_type(occ["meal"], lang_norm).upper()
+            meal_flag = t(
+                "common.meal_short_lunch" if occ["meal"] == "Pranzo" else "common.meal_short_dinner",
+                lang_norm,
+            )
+
+            if len(occ["canteens"]) >= len(CANTEENS) and len(CANTEENS) > 0:
+                canteen_label = t("common.all_canteens", lang_norm)
+            elif occ["canteens"]:
+                canteen_label = ", ".join(c.replace("Mensa ", "").upper() for c in occ["canteens"])
+            else:
+                canteen_label = "-"
+
+            table_rows.append([
+                {"text": date_label, "align": "left"},
+                {"text": meal_label, "align": "center"},
+                {"text": canteen_label, "align": "left"},
+            ])
+            fb_table.append(f"{wd:<3} {f'{d.day} {month_name}':<6} {f'{diff}{day_suffix}':<4} {meal_flag} {canteen_label}")
+
+        blocks.append({"type": "table", "cells": table_rows})
+        if len(occurrences) > max_rich:
+            more_msg = t("dish.more_occurrences", lang_norm, count=len(occurrences) - max_rich)
+            blocks.append({"type": "paragraph", "text": more_msg})
+            fb_table.append("")
+            fb_table.append(t("dish.more_occurrences_short", lang_norm, count=len(occurrences) - max_rich))
+
+        fb_lines.append("```")
+        fb_lines.extend(fb_table)
+        fb_lines.append("```")
+
+    ingredients = (dish_details or {}).get("ingredients") or []
+    if ingredients:
+        ing_rows: List[List[Dict[str, Any]]] = [[
+            {"text": t("dish.col_ingredient", lang_norm), "is_header": True, "align": "left"},
+            {"text": t("dish.col_notes", lang_norm), "is_header": True, "align": "center"},
+        ]]
+        fb_ing_lines: List[str] = []
+        for ing in ingredients:
+            ing_name = str(ing.get("name") or "").strip()
+            flags: List[str] = []
+            if ing.get("has_allergen"):
+                flags.append(t("dish.flag_allergen", lang_norm))
+            if ing.get("has_datasheet"):
+                flags.append(t("dish.flag_datasheet", lang_norm))
+            note_label = ", ".join(flags) if flags else t("dish.flag_none", lang_norm)
+            ing_rows.append([
+                {"text": ing_name, "align": "left"},
+                {"text": note_label, "align": "center"},
+            ])
+            fb_ing_lines.append(f"{ing_name} ({note_label})" if flags else ing_name)
+
+        blocks.append({
+            "type": "details",
+            "summary": t("dish.ingredients_summary", lang_norm, count=len(ingredients)),
+            "blocks": [
+                {"type": "table", "cells": ing_rows},
+                {"type": "paragraph", "text": t("dish.disclaimer_short", lang_norm)},
+            ],
+        })
+        fb_lines.extend([
+            "",
+            f"*{t('dish.ingredients_summary', lang_norm, count=len(ingredients))}*",
+            "```",
+            *fb_ing_lines,
+            "```",
+            f"_{t('dish.disclaimer_short', lang_norm)}_",
+        ])
+
+    refresh_cb = _make_dish_refresh_callback(target_clean, dish_details=dish_details, dish_id=dish_id)
+    btn_rows = [[{"text": t("btn.refresh", lang_norm), "callback_data": refresh_cb}]]
+    blocks.extend(_make_rich_button_blocks(btn_rows))
+    return blocks, "\n".join(fb_lines), _rich_rows_to_inline_markup(btn_rows)
+
+
+def build_canteen_info_rich_message(
+    canteen: Dict[str, Any],
+    lang: str = DEFAULT_LANG,
+    today_date=None,
+) -> Tuple[list, str, Optional[InlineKeyboardMarkup]]:
+    """Costruisce il Rich Message con mappa, servizi, orari e festività (cachato per versione/data/lingua)."""
+    lang_norm = resolve_lang(lang)
+    ref_today = today_date or now_rome().date()
+    today_idx = ref_today.weekday()
+
+    c_name = canteen["name"]
+    c_id = canteen.get("id", "")
+    cache_key: Optional[Tuple[Any, ...]] = (
+        ("canteen_info", _DATA_VERSION, c_id, ref_today.isoformat(), lang_norm) if c_id else None
+    )
+    if cache_key is not None:
+        cached = _ui_cache_get(cache_key)
+        if cached is not None:
+            return cached
+    seats = canteen.get("seats", t("common.na", lang_norm))
+    lat = canteen.get("coordinates", {}).get("lat")
+    lon = canteen.get("coordinates", {}).get("lon")
+    website = canteen.get("website")
+    maps_url = f"https://maps.google.com/?q={lat},{lon}" if (lat and lon) else None
+
+    blocks: list = [{"type": "heading", "size": 1, "text": c_name.upper()}]
+
+    if lat and lon:
+        blocks.append({
+            "type": "map",
+            "location": {"latitude": float(lat), "longitude": float(lon)},
+            "zoom": 16,
+            "width": 640,
+            "height": 360,
+        })
+
+    info_lines: List[str] = []
+    if canteen.get("services"):
+        services = ", ".join(localize_canteen_service(s, lang_norm) for s in canteen["services"])
+        info_lines.append(t("common.services_line", lang_norm, services=services))
+    info_lines.append(t("common.capacity_line", lang_norm, seats=seats))
+    blocks.append({"type": "paragraph", "text": "\n".join(info_lines)})
+
+    future_closure = get_future_closures_text(c_id, ref_today, lang_norm)
+    if future_closure:
+        blocks.append(_rich_blockquote(future_closure))
+
+    blocks.append({"type": "divider"})
+    blocks.append({"type": "heading", "size": 2, "text": t("canteen.hours_title", lang_norm)})
+
+    mensa_sched = canteen.get("opening_hours", {}).get("mensa", {})
+    table_rows: List[List[Dict[str, Any]]] = [[
+        {"text": t("common.col_day", lang_norm), "is_header": True, "align": "left"},
+        {"text": t("common.col_lunch", lang_norm), "is_header": True, "align": "center"},
+        {"text": t("common.col_dinner", lang_norm), "is_header": True, "align": "center"},
+    ]]
+    fb_mensa_lines: List[str] = []
+    for i in range(7):
+        day_date = ref_today - timedelta(days=today_idx) + timedelta(days=i)
+        day_name = format_weekday_name(i, lang_norm)
+        d_status = get_holiday_status(c_id, day_date)
+        if d_status == "closed":
+            p_str = t("common.closed_holiday", lang_norm)
+            c_str = t("common.closed_holiday", lang_norm)
+            fb_mensa_lines.append(f"{day_name:<3} {t('common.closed_holiday_full', lang_norm)}")
+        else:
+            orig_slots = mensa_sched.get(str(i), [])
+            p_slots = [] if d_status == "dinner_only" else [
+                s for s in orig_slots if (h := _parse_slot_hour(s)) is not None and h < 16
+            ]
+            c_slots = [] if d_status == "lunch_only" else [
+                s for s in orig_slots if (h := _parse_slot_hour(s)) is not None and h >= 16
+            ]
+            p_str = ", ".join(p_slots) if p_slots else t("common.closed_day", lang_norm)
+            c_str = ", ".join(c_slots) if c_slots else t("common.closed_day", lang_norm)
+            combined = p_slots + c_slots
+            if not combined:
+                fb_mensa_lines.append(f"{day_name:<3} {t('common.closed_day', lang_norm)}")
+            else:
+                for idx_s, slot in enumerate(combined):
+                    prefix = f"{day_name:<3}" if idx_s == 0 else "   "
+                    fb_mensa_lines.append(f"{prefix} {slot}")
+
+        table_rows.append([
+            {"text": day_name, "align": "left"},
+            {"text": p_str, "align": "center"},
+            {"text": c_str, "align": "center"},
+        ])
+    blocks.append({"type": "table", "cells": table_rows})
+
+    pv_sched = canteen.get("opening_hours", {}).get("prendi_e_vai", {})
+    fb_pv_lines: List[str] = []
+    if pv_sched and any(pv_sched.get(str(i)) for i in range(7)):
+        blocks.append({"type": "divider"})
+        blocks.append({"type": "heading", "size": 2, "text": t("canteen.takeaway_hours_title", lang_norm)})
+        pv_rows: List[List[Dict[str, Any]]] = [[
+            {"text": t("common.col_day", lang_norm), "is_header": True, "align": "left"},
+            {"text": t("common.col_hours", lang_norm), "is_header": True, "align": "center"},
+        ]]
+        for i in range(7):
+            day_date = ref_today - timedelta(days=today_idx) + timedelta(days=i)
+            day_name = format_weekday_name(i, lang_norm)
+            d_status = get_holiday_status(c_id, day_date)
+            if d_status == "closed":
+                s_str = t("common.closed_holiday", lang_norm)
+                fb_pv_lines.append(f"{day_name:<3} {t('common.closed_holiday_full', lang_norm)}")
+            else:
+                slots = pv_sched.get(str(i), [])
+                s_str = ", ".join(slots) if slots else t("common.closed_day", lang_norm)
+                fb_pv_lines.append(f"{day_name:<3} {s_str}")
+            pv_rows.append([
+                {"text": day_name, "align": "left"},
+                {"text": s_str, "align": "center"},
+            ])
+        blocks.append({"type": "table", "cells": pv_rows})
+
+    buttons_row: List[Dict[str, str]] = []
+    if website:
+        buttons_row.append({"text": t("btn.website", lang_norm), "url": website})
+    if maps_url:
+        buttons_row.append({"text": t("btn.google_maps", lang_norm), "url": maps_url})
+    if buttons_row:
+        blocks.extend(_make_rich_button_blocks([buttons_row]))
+
+    fb_lines = [f"*{_escape_md(c_name.upper())}*", ""]
+    fb_lines.extend(_escape_md(line) for line in info_lines)
+    if future_closure:
+        fb_lines.append(f"> {_escape_md(future_closure)}")
+    fb_lines.extend(["", f"*{t('canteen.hours_title', lang_norm)}*", "```", *fb_mensa_lines, "```"])
+    if fb_pv_lines:
+        fb_lines.extend(["", f"*{t('canteen.takeaway_hours_title', lang_norm)}*", "```", *fb_pv_lines, "```"])
+
+    fallback_markup = _rich_rows_to_inline_markup([buttons_row]) if buttons_row else None
+    result = (blocks, "\n".join(fb_lines), fallback_markup)
+    return _ui_cache_set(cache_key, result) if cache_key is not None else result
+
+
+def build_all_rates_rich_message(
+    lang: str = DEFAULT_LANG,
+) -> Tuple[list, str, Optional[InlineKeyboardMarkup]]:
+    """Costruisce la tabella completa delle tariffe ISEE localizzata (cachata per versione dati)."""
+    lang_norm = resolve_lang(lang)
+    cache_key = ("all_rates", _DATA_VERSION, lang_norm)
+    cached = _ui_cache_get(cache_key)
+    if cached is not None:
+        return cached
+    table_rows: List[List[Dict[str, Any]]] = [[
+        {"text": t("common.col_isee_band", lang_norm), "is_header": True, "align": "left"},
+        {"text": t("common.col_full", lang_norm), "is_header": True, "align": "center"},
+        {"text": t("common.col_red_a", lang_norm), "is_header": True, "align": "center"},
+        {"text": t("common.col_red_b", lang_norm), "is_header": True, "align": "center"},
+        {"text": t("common.col_red_c", lang_norm), "is_header": True, "align": "center"},
+    ]]
+    for r in RATES:
+        table_rows.append([
+            {"text": localize_rate_label(r, lang_norm), "align": "left"},
+            {"text": format_price(r.get("pasto_completo"), lang_norm), "align": "center"},
+            {"text": format_price(r.get("pasto_ridotto_a"), lang_norm), "align": "center"},
+            {"text": format_price(r.get("pasto_ridotto_b"), lang_norm), "align": "center"},
+            {"text": format_price(r.get("pasto_ridotto_c"), lang_norm), "align": "center"},
+        ])
+
+    combo_items = [
+        t("rates.combo_full", lang_norm),
+        t("rates.combo_red_a", lang_norm),
+        t("rates.combo_red_b", lang_norm),
+        t("rates.combo_red_c", lang_norm),
+    ]
+
+    blocks = [
+        {"type": "heading", "size": 1, "text": t("rates.all_title", lang_norm)},
+        {"type": "paragraph", "text": t("rates.all_intro", lang_norm)},
+        {"type": "table", "cells": table_rows},
+        {"type": "divider"},
+        {"type": "heading", "size": 2, "text": t("rates.legend_title", lang_norm)},
+        _rich_list_block(combo_items),
+        {"type": "divider"},
+        {
+            "type": "paragraph",
+            "text": [
+                t("rates.footer_before_link", lang_norm),
+                {"type": "url", "text": t("rates.footer_link_text", lang_norm), "url": DSU_RATES_URL},
+                t("rates.footer_after_link", lang_norm),
+            ],
+        },
+    ]
+
+    fb_rate_lines = [
+        f"{localize_rate_label(r, lang_norm)}: "
+        f"{format_price(r.get('pasto_completo'), lang_norm)} / "
+        f"{format_price(r.get('pasto_ridotto_a'), lang_norm)} / "
+        f"{format_price(r.get('pasto_ridotto_b'), lang_norm)} / "
+        f"{format_price(r.get('pasto_ridotto_c'), lang_norm)}"
+        for r in RATES
+    ]
+    fb_parts = [f"*{_escape_md(t('rates.all_title', lang_norm))}*"]
+    if fb_rate_lines:
+        fb_parts.extend(["", "```", *fb_rate_lines, "```"])
+    fb_parts.extend(["", t("rates.fb_all_footer", lang_norm, url=DSU_RATES_URL)])
+    fallback_text = "\n".join(fb_parts)
+    return _ui_cache_set(cache_key, (blocks, fallback_text, None))
+
+
+def build_rate_rich_message(
+    band: Dict[str, Any],
+    isee_val: Optional[float] = None,
+    lang: str = DEFAULT_LANG,
+) -> Tuple[list, str, Optional[InlineKeyboardMarkup]]:
+    """Costruisce la scheda Rich Message per una specifica fascia ISEE (cachata per versione dati)."""
+    lang_norm = resolve_lang(lang)
+    cache_key = (
+        "rate",
+        _DATA_VERSION,
+        bool(band.get("scholarship")),
+        str(band.get("original_label") or ""),
+        isee_val,
+        lang_norm,
+    )
+    cached = _ui_cache_get(cache_key)
+    if cached is not None:
+        return cached
+    if band.get("scholarship"):
+        heading_title = t("rates.scholarship_title", lang_norm)
+    else:
+        heading_title = t("rates.band_title", lang_norm, label=str(band.get("original_label") or "").upper())
+
+    blocks: list = [{"type": "heading", "size": 1, "text": heading_title}]
+    if isee_val is not None and not band.get("scholarship"):
+        blocks.append({
+            "type": "paragraph",
+            "text": t("rates.isee_value_line", lang_norm, value=f"{isee_val:,.2f}"),
+        })
+
+    items_ord = ("pasto_completo", "pasto_ridotto_a", "pasto_ridotto_b", "pasto_ridotto_c")
+    table_rows: List[List[Dict[str, Any]]] = [[
+        {"text": t("common.col_meal_type", lang_norm), "is_header": True, "align": "left"},
+        {"text": t("common.col_price", lang_norm), "is_header": True, "align": "center"},
+    ]]
+    fb_code: List[str] = []
+    for idx, key in enumerate(items_ord):
+        if idx > 0:
+            fb_code.append("-----------")
+        label = localize_meal_combo_label(key, lang_norm)
+        price_str = format_price(band.get(key), lang_norm)
+        table_rows.append([
+            {"text": label, "align": "left"},
+            {"text": price_str, "align": "center"},
+        ])
+        fb_code.append(f"{label.upper()} {price_str}")
+
+    combo_items = [
+        t("rates.combo_full", lang_norm),
+        t("rates.combo_red_a", lang_norm),
+        t("rates.combo_red_b", lang_norm),
+        t("rates.combo_red_c", lang_norm),
+    ]
+
+    blocks.extend([
+        {"type": "table", "cells": table_rows},
+        {"type": "divider"},
+        {"type": "heading", "size": 2, "text": t("rates.composition_title", lang_norm)},
+        _rich_list_block(combo_items),
+        {"type": "divider"},
+        {
+            "type": "paragraph",
+            "text": [
+                t("rates.footer_before_link", lang_norm),
+                {"type": "url", "text": t("rates.footer_link_text", lang_norm), "url": DSU_RATES_URL},
+                t("rates.footer_after_link", lang_norm),
+            ],
+        },
+    ])
+
+    fb_text = f"*{heading_title}*\n\n```\n" + "\n".join(fb_code) + "\n```"
+    return _ui_cache_set(cache_key, (blocks, fb_text, None))
+
+
+def build_links_rich_message(
+    lang: str = DEFAULT_LANG,
+) -> Tuple[list, str, Optional[InlineKeyboardMarkup]]:
+    """Costruisce il Rich Message localizzato per /links (cachato per versione/lingua)."""
+    lang_norm = resolve_lang(lang)
+    cache_key = ("links", _DATA_VERSION, lang_norm)
+    cached = _ui_cache_get(cache_key)
+    if cached is not None:
+        return cached
+    ig_label = t("links.item_ig", lang_norm, handle=INSTAGRAM_HANDLE)
+
+    blocks = [
+        {"type": "heading", "size": 1, "text": t("links.title", lang_norm)},
+        {"type": "heading", "size": 2, "text": t("links.sec_our_channels", lang_norm)},
+        {
+            "type": "paragraph",
+            "text": [
+                "• ", {"type": "url", "text": t("links.item_support", lang_norm), "url": SUPPORT_TELEGRAM_URL}, "\n",
+                "• ", {"type": "url", "text": ig_label, "url": INSTAGRAM_URL}, "\n",
+                "• ", {"type": "url", "text": t("links.item_updates", lang_norm), "url": UPDATES_CHANNEL_URL},
+            ],
+        },
+        {"type": "divider"},
+        {"type": "heading", "size": 2, "text": t("links.sec_dsu_channels", lang_norm)},
+        {
+            "type": "paragraph",
+            "text": [
+                "• ", {"type": "url", "text": t("links.item_dsu_site", lang_norm), "url": DSU_WEBSITE_URL}, "\n",
+                "• ", {"type": "url", "text": t("links.item_dsu_desk", lang_norm), "url": DSU_STUDENT_DESK_URL}, "\n",
+                "• ", {"type": "url", "text": t("links.item_dsu_ig", lang_norm), "url": DSU_INSTAGRAM_URL}, "\n",
+                "• ", {"type": "url", "text": t("links.item_dsu_fb", lang_norm), "url": DSU_FACEBOOK_URL}, "\n",
+                "• ", {"type": "url", "text": t("links.item_dsu_wa", lang_norm), "url": DSU_WHATSAPP_URL}, "\n",
+                "• ", {"type": "url", "text": t("links.item_dsu_tg", lang_norm), "url": DSU_TELEGRAM_URL},
+            ],
+        },
+    ]
+
+    fb_text = (
+        f"*{t('links.title', lang_norm)}*\n\n"
+        f"*{t('links.sec_our_channels', lang_norm)}*\n"
+        f"• [{t('links.item_support', lang_norm)}]({SUPPORT_TELEGRAM_URL})\n"
+        f"• [{ig_label}]({INSTAGRAM_URL})\n"
+        f"• [{t('links.item_updates', lang_norm)}]({UPDATES_CHANNEL_URL})\n\n"
+        f"*{t('links.sec_dsu_channels', lang_norm)}*\n"
+        f"• [{t('links.item_dsu_site', lang_norm)}]({DSU_WEBSITE_URL})\n"
+        f"• [{t('links.item_dsu_desk', lang_norm)}]({DSU_STUDENT_DESK_URL})\n"
+        f"• [{t('links.item_dsu_ig', lang_norm)}]({DSU_INSTAGRAM_URL})\n"
+        f"• [{t('links.item_dsu_fb', lang_norm)}]({DSU_FACEBOOK_URL})\n"
+        f"• [{t('links.item_dsu_wa', lang_norm)}]({DSU_WHATSAPP_URL})\n"
+        f"• [{t('links.item_dsu_tg', lang_norm)}]({DSU_TELEGRAM_URL})"
+    )
+    return _ui_cache_set(cache_key, (blocks, fb_text, None))
+
+
+def build_settings_rich_message(
+    lang: str = DEFAULT_LANG,
+    saved_remote: bool = True,
+) -> Tuple[list, str, InlineKeyboardMarkup]:
+    """Costruisce la scheda /settings con selettore lingua."""
+    lang_norm = resolve_lang(lang)
+    lang_label = get_language_label(lang_norm)
+
+    lang_buttons: List[Dict[str, str]] = []
+    for code in SUPPORTED_LANGS:
+        native = get_language_label(code).upper()
+        key = "settings.btn_lang_active" if code == lang_norm else "settings.btn_lang_inactive"
+        lang_buttons.append({
+            "text": t(key, lang_norm, lang_name=native).strip(),
+            "callback_data": f"set|lang|{code}",
+        })
+    btn_rows = [lang_buttons[i : i + 2] for i in range(0, len(lang_buttons), 2)]
+
+    blocks: list = [
+        {"type": "heading", "size": 1, "text": t("settings.title", lang_norm)},
+        {"type": "paragraph", "text": t("settings.intro", lang_norm)},
+        {
+            "type": "table",
+            "cells": [
+                [
+                    {"text": t("common.col_field", lang_norm), "is_header": True, "align": "left"},
+                    {"text": t("common.col_detail", lang_norm), "is_header": True, "align": "left"},
+                ],
+                [
+                    {"text": t("settings.row_language", lang_norm), "align": "left"},
+                    {"text": lang_label, "align": "left"},
+                ],
+            ],
+        },
+    ]
+    if not saved_remote:
+        blocks.append(_rich_blockquote(t("settings.note_local_only", lang_norm)))
+    blocks.extend(_make_rich_button_blocks(btn_rows))
+
+    fb_lines = [
+        f"*{t('settings.title', lang_norm)}*",
+        "",
+        t("settings.intro", lang_norm),
+        "",
+        f"*{t('settings.row_language', lang_norm)}*: {lang_label}",
+    ]
+    if not saved_remote:
+        fb_lines.append(f"> {t('settings.note_local_only', lang_norm)}")
+    return blocks, "\n".join(fb_lines), _rich_rows_to_inline_markup(btn_rows)
+
+
+# ==============================================================================
+# 6. HANDLERS TELEGRAM
+# ==============================================================================
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Gestisce /start (privato: sticker + tastiera persistente + benvenuto; gruppo: effimero IT)."""
+    chat = update.effective_chat
+    user = update.effective_user
+    if not chat:
+        return
+    is_private = chat.type == "private"
+    is_group = chat.type in ("group", "supergroup")
+    thread_id = _get_topic_thread_id(update.effective_message, chat)
+
+    if is_private and user:
+        await ensure_data_fresh()
+        detected = resolve_lang(None, user.language_code)
+        _, lang = await sync_user_profile_to_worker(
+            telegram_id=user.id,
+            username=user.username,
+            first_name=user.first_name,
+            detected_lang=detected,
+        )
+        if context.args and context.args[0].strip().lower() == "settings":
+            await settings_command(update, context)
+            return
+        if update.message and WELCOME_STICKER_ID:
+            try:
+                await update.message.reply_sticker(
+                    WELCOME_STICKER_ID,
+                    reply_markup=get_canteen_reply_keyboard(),
+                )
+            except Exception as e:
+                logger.warning(f"Invio sticker fallito: {e}")
+        blocks, fb_text, fb_markup = build_welcome_rich_message(is_group=False, lang=lang)
+        await send_rich_message_or_fallback(
+            bot=context.bot,
+            chat_id=chat.id,
+            blocks=blocks,
+            fallback_text=fb_text,
+            fallback_markup=fb_markup,
+            is_group=False,
+        )
+        return
+
+    if is_group and user:
+        blocks, fb_text, fb_markup = build_welcome_rich_message(is_group=True, lang=DEFAULT_LANG)
+        await send_rich_message_or_fallback(
+            bot=context.bot,
+            chat_id=chat.id,
+            blocks=blocks,
+            fallback_text=fb_text,
+            fallback_markup=fb_markup,
+            user_id=user.id,
+            is_group=True,
+            message_thread_id=thread_id,
+        )
+
+
+async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Gestisce /menu (effimero IT nei gruppi, localizzato in privato)."""
+    chat = update.effective_chat
+    user = update.effective_user
+    if not chat:
+        return
+    await ensure_data_fresh()
+    is_group = chat.type in ("group", "supergroup")
+    thread_id = _get_topic_thread_id(update.effective_message, chat)
+    lang = DEFAULT_LANG if is_group else await get_user_lang(user.id, user.language_code) if user else DEFAULT_LANG
+
+    blocks, fb_text, fb_markup = build_menu_selection_rich_message(lang=lang)
+    await send_rich_message_or_fallback(
+        bot=context.bot,
+        chat_id=chat.id,
+        blocks=blocks,
+        fallback_text=fb_text,
+        fallback_markup=fb_markup,
+        user_id=user.id if (user and is_group) else None,
+        is_group=is_group,
+        message_thread_id=thread_id,
+    )
+
+
+async def links_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Gestisce /links (effimero IT nei gruppi, localizzato in privato)."""
+    chat = update.effective_chat
+    user = update.effective_user
+    if not chat:
+        return
+    is_group = chat.type in ("group", "supergroup")
+    thread_id = _get_topic_thread_id(update.effective_message, chat)
+    lang = DEFAULT_LANG if is_group else await get_user_lang(user.id, user.language_code) if user else DEFAULT_LANG
+
+    blocks, fb_text, fb_markup = build_links_rich_message(lang=lang)
+    await send_rich_message_or_fallback(
+        bot=context.bot,
+        chat_id=chat.id,
+        blocks=blocks,
+        fallback_text=fb_text,
+        fallback_markup=fb_markup,
+        user_id=user.id if (user and is_group) else None,
+        is_group=is_group,
+        message_thread_id=thread_id,
+    )
+
+
+async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Gestisce /settings: in privato mostra selettore lingua, nei gruppi rimanda in privato."""
+    chat = update.effective_chat
+    user = update.effective_user
+    if not chat or not user:
+        return
+
+    if chat.type in ("group", "supergroup"):
+        lang = DEFAULT_LANG
+        thread_id = _get_topic_thread_id(update.effective_message, chat)
+        btn_label = t("btn.open_private", lang)
+        btn_rows = [[{"text": btn_label, "url": f"https://t.me/{BOT_USERNAME}?start=settings"}]]
+        blocks = [
+            {"type": "heading", "size": 1, "text": t("settings.title", lang)},
+            {"type": "paragraph", "text": t("settings.group_body", lang)},
+            *_make_rich_button_blocks(btn_rows),
+        ]
+        fb_text = f"*{t('settings.title', lang)}*\n\n{t('settings.group_body', lang)}"
+        await send_rich_message_or_fallback(
+            bot=context.bot,
+            chat_id=chat.id,
+            blocks=blocks,
+            fallback_text=fb_text,
+            fallback_markup=_rich_rows_to_inline_markup(btn_rows),
+            user_id=user.id,
+            is_group=True,
+            message_thread_id=thread_id,
+        )
+        return
+
+    detected = resolve_lang(None, user.language_code)
+    saved_remote, lang = await sync_user_profile_to_worker(
+        telegram_id=user.id,
+        username=user.username,
+        first_name=user.first_name,
+        detected_lang=detected,
+    )
+    blocks, fb_text, fb_markup = build_settings_rich_message(
+        lang=lang,
+        saved_remote=saved_remote,
+    )
+    await send_rich_message_or_fallback(
+        bot=context.bot,
+        chat_id=chat.id,
+        blocks=blocks,
+        fallback_text=fb_text,
+        fallback_markup=fb_markup,
+        is_group=False,
+    )
+
+
+async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Gestisce i click sui bottoni inline (rm, sel_canteen, upd, upd_id, upd_t, upd_rm, set|lang)."""
+    query = update.callback_query
+    if not query or not query.data:
+        return
+
+    data = query.data.split("|")
+    action = data[0]
+    user = query.from_user
+    chat = query.message.chat if query.message else None
+    is_group = bool(chat and chat.type in ("group", "supergroup"))
+    lang = DEFAULT_LANG if is_group else await get_user_lang(user.id, user.language_code) if user else DEFAULT_LANG
+
+    if action == "set" and len(data) >= 3 and data[1] == "lang":
+        new_lang = resolve_lang(data[2])
+        if is_group or not user:
+            await query.answer()
+            return
+        saved_remote, resolved = await sync_user_profile_to_worker(
+            telegram_id=user.id,
+            username=user.username,
+            first_name=user.first_name,
+            lang=new_lang,
+        )
+        await query.answer(t("settings.toast_lang_saved", resolved, lang_name=get_language_label(resolved)))
+        blocks, fb_text, fb_markup = build_settings_rich_message(
+            lang=resolved,
+            saved_remote=saved_remote,
+        )
+        await safe_edit_message(context.bot, query, text=fb_text, rich_blocks=blocks, reply_markup=fb_markup)
+        return
+
     try:
-        await safe_edit_message(bot, query, rich_blocks=blocks)
-    except Exception as e:
-        logger.warning(f"Rich message edit fallito ({e}), provo fallback testuale.")
-        try:
-            await safe_edit_message(bot, query, text=fallback_text, reply_markup=fallback_markup, parse_mode=ParseMode.MARKDOWN)
-        except Exception as e2:
-            logger.warning(f"Fallback edit fallito: {e2}")
+        await query.answer()
+    except Exception:
+        pass
+
+    await ensure_data_fresh()
+
+    if action == "rm" and len(data) >= 4:
+        canteen_id, date_str, meal_type = data[1], data[2], data[3]
+        blocks, fb_text, fb_markup = build_canteen_rich_message(canteen_id, date_str, meal_type, lang=lang)
+        await safe_edit_message(context.bot, query, text=fb_text, rich_blocks=blocks, reply_markup=fb_markup)
+        return
+
+    if action == "sel_canteen" and len(data) >= 2:
+        canteen_id = data[1]
+        if canteen_id == "reset":
+            blocks, fb_text, fb_markup = build_menu_selection_rich_message(lang=lang)
+            await safe_edit_message(context.bot, query, text=fb_text, rich_blocks=blocks, reply_markup=fb_markup)
+            return
+
+        now_dt = now_rome()
+        blocks, fb_text, fb_markup = build_canteen_rich_message(
+            canteen_id,
+            now_dt.strftime("%Y-%m-%d"),
+            current_meal_type(now_dt),
+            lang=lang,
+        )
+        await safe_edit_message(context.bot, query, text=fb_text, rich_blocks=blocks, reply_markup=fb_markup)
+        return
+
+    if action in ("upd", "upd_id", "upd_t", "upd_rm") and len(data) >= 2:
+        raw_arg = "|".join(data[1:])
+        dish_id: Optional[str] = None
+        dish_name: str = raw_arg
+        if action == "upd_id":
+            dish_id = raw_arg.strip()
+            dish_name = _DISH_ID_TO_NAME.get(dish_id, "")
+        elif action == "upd_t":
+            dish_name = _DISH_TOKEN_MAP.get(raw_arg.strip(), "")
+        lookup_key = dish_id or dish_name
+        dish_details = await fetch_dish_details_from_worker(lookup_key, lang=lang) if lookup_key else None
+        if not dish_name and isinstance(dish_details, dict):
+            dish_name = str(dish_details.get("name_it") or dish_details.get("name") or "").strip().upper()
+        if not dish_name:
+            return
+        blocks, fb_text, fb_markup = build_dish_rich_message(
+            dish_name,
+            lang=lang,
+            dish_details=dish_details,
+            dish_id=dish_id,
+        )
+        await safe_edit_message(context.bot, query, text=fb_text, rich_blocks=blocks, reply_markup=fb_markup)
+
 
 async def handle_canteen_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Gestisce il tap sui pulsanti delle mense (MARTIRI, BETTI, CAMMEO)."""
+    """Gestisce il tap sui pulsanti persistenti delle mense in chat privata."""
+    if not update.message or not update.effective_chat:
+        return
+    await ensure_data_fresh()
     text = (update.message.text or "").strip().upper()
     canteen_id = None
     for c_id, c_name in CANTEENS.items():
-        clean = c_name.replace("Mensa ", "").upper()
-        if clean == text or c_id.upper() == text:
+        if c_name.replace("Mensa ", "").upper() == text or c_id.upper() == text:
             canteen_id = c_id
             break
-
     if not canteen_id:
         return
 
-    tz = pytz.timezone('Europe/Rome')
-    now = datetime.now(tz)
-    today_str = now.strftime("%Y-%m-%d")
-    meal_type = "Cena" if now.time() >= time(15, 0) else "Pranzo"
+    user = update.effective_user
+    lang = await get_user_lang(user.id, user.language_code) if user else DEFAULT_LANG
+    now_dt = now_rome()
+    blocks, fb_text, fb_markup = build_canteen_rich_message(
+        canteen_id,
+        now_dt.strftime("%Y-%m-%d"),
+        current_meal_type(now_dt),
+        lang=lang,
+    )
+    await send_rich_message_or_fallback(
+        bot=context.bot,
+        chat_id=update.effective_chat.id,
+        blocks=blocks,
+        fallback_text=fb_text,
+        fallback_markup=fb_markup,
+        is_group=False,
+    )
 
-    await send_canteen_rich_message(context.bot, update.effective_chat.id, canteen_id, today_str, meal_type)
 
 async def handle_group_mention(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Gestisce l'evocazione del bot nei gruppi, rispondendo con messaggi effimeri visibili solo all'utente."""
+    """Risponde in modo effimero (lingua IT) alle menzioni del bot nei gruppi."""
     if not update.message:
         return
     chat = update.effective_chat
@@ -2317,144 +2511,482 @@ async def handle_group_mention(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     text = (update.message.text or update.message.caption or "").strip()
-    bot_username = (context.bot.username or "cibounipibot").lower()
+    bot_username = (context.bot.username or BOT_USERNAME).lower()
     msg_lower = text.lower()
-
-    # Verifica che il messaggio contenga effettivamente una menzione del bot
-    if f"@{bot_username}" not in msg_lower and "@cibounipibot" not in msg_lower:
+    if f"@{bot_username}" not in msg_lower and f"@{BOT_USERNAME.lower()}" not in msg_lower:
         return
 
-    # Controlla se viene specificata una mensa nel messaggio
+    await ensure_data_fresh()
+    thread_id = _get_topic_thread_id(update.message, chat)
     canteen_id = None
     for c_id, c_name in CANTEENS.items():
-        clean = c_name.replace("Mensa ", "").lower()
-        if clean in msg_lower or c_id.lower() in msg_lower:
+        clean = c_name.replace("Mensa ", "").strip().lower()
+        c_id_low = c_id.strip().lower()
+        if (clean and re.search(rf"\b{re.escape(clean)}\b", msg_lower)) or (
+            c_id_low and re.search(rf"\b{re.escape(c_id_low)}\b", msg_lower)
+        ):
             canteen_id = c_id
             break
 
     if canteen_id:
-        tz = pytz.timezone('Europe/Rome')
-        now = datetime.now(tz)
-        today_str = now.strftime("%Y-%m-%d")
-        meal_type = "Cena" if now.time() >= time(15, 0) else "Pranzo"
-        await send_canteen_rich_message(
-            bot=context.bot,
-            chat_id=chat.id,
-            canteen_id=canteen_id,
-            date_str=today_str,
-            meal_type=meal_type,
-            user_id=user.id,
-            is_group=True
+        now_dt = now_rome()
+        blocks, fb_text, fb_markup = build_canteen_rich_message(
+            canteen_id,
+            now_dt.strftime("%Y-%m-%d"),
+            current_meal_type(now_dt),
+            lang=DEFAULT_LANG,
         )
     else:
-        # Invia il benvenuto effimero dedicato al gruppo (senza comandi e senza bottoni mense)
-        await send_welcome_rich_message(
-            bot=context.bot,
-            chat_id=chat.id,
-            user_id=user.id,
-            is_group=True
+        blocks, fb_text, fb_markup = build_welcome_rich_message(is_group=True, lang=DEFAULT_LANG)
+
+    await send_rich_message_or_fallback(
+        bot=context.bot,
+        chat_id=chat.id,
+        blocks=blocks,
+        fallback_text=fb_text,
+        fallback_markup=fb_markup,
+        user_id=user.id,
+        is_group=True,
+        message_thread_id=thread_id,
+    )
+
+
+async def inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Gestisce le ricerche inline (vuota, i:, t:, p:) con supporto multilingua e icone xunipibot/core."""
+    iq = update.inline_query
+    if not iq:
+        return
+    await ensure_data_fresh()
+    query = iq.query or ""
+    user = iq.from_user
+    chat_type = getattr(iq, "chat_type", None)
+    if chat_type in ("group", "supergroup"):
+        lang = DEFAULT_LANG
+    elif user:
+        lang = await get_user_lang(user.id, user.language_code)
+    else:
+        lang = DEFAULT_LANG
+
+    results: List[InlineQueryResultArticle] = []
+    now_dt = now_rome()
+    today_str = now_dt.strftime("%Y-%m-%d")
+    meal_type = current_meal_type(now_dt)
+
+    if not query:
+        blocks_all, _, _ = build_canteen_rich_message("all", today_str, meal_type, lang=lang, today_date=now_dt.date())
+        results.append(InlineQueryResultArticle(
+            id=str(uuid4()),
+            title=t("common.all_canteens", lang),
+            description=t("inline.all_desc", lang),
+            thumbnail_url=ICONS["tutte"],
+            thumbnail_width=INLINE_THUMBNAIL_SIZE,
+            thumbnail_height=INLINE_THUMBNAIL_SIZE,
+            input_message_content=CustomInputRichMessageContent(blocks_all),
+        ))
+
+        for c_id, c_name in sorted(CANTEENS.items(), key=lambda x: x[1]):
+            blocks_c, _, _ = build_canteen_rich_message(c_id, today_str, meal_type, lang=lang, today_date=now_dt.date())
+            results.append(InlineQueryResultArticle(
+                id=str(uuid4()),
+                title=c_name.upper(),
+                description=t("inline.canteen_desc", lang),
+                thumbnail_url=ICONS["mensa"],
+                thumbnail_width=INLINE_THUMBNAIL_SIZE,
+                thumbnail_height=INLINE_THUMBNAIL_SIZE,
+                input_message_content=CustomInputRichMessageContent(blocks_c),
+            ))
+
+        instructions = [
+            ("inst_p", "inline.inst_dish_title", "inline.inst_dish_desc", "inline.inst_dish_heading", "inline.inst_dish_body", "p:"),
+            ("inst_i", "inline.inst_info_title", "inline.inst_info_desc", "inline.inst_info_heading", "inline.inst_info_body", "i:"),
+            ("inst_t", "inline.inst_rates_title", "inline.inst_rates_desc", "inline.inst_rates_heading", "inline.inst_rates_body", "t:"),
+        ]
+        for inst_id, title_k, desc_k, head_k, body_k, switch_q in instructions:
+            results.append(InlineQueryResultArticle(
+                id=inst_id,
+                title=t(title_k, lang),
+                description=t(desc_k, lang),
+                thumbnail_url=ICONS["info"],
+                thumbnail_width=INLINE_THUMBNAIL_SIZE,
+                thumbnail_height=INLINE_THUMBNAIL_SIZE,
+                input_message_content=CustomInputRichMessageContent([
+                    {"type": "heading", "size": 1, "text": t(head_k, lang)},
+                    {"type": "paragraph", "text": t(body_k, lang, bot_username=BOT_USERNAME)},
+                    {
+                        "type": "buttons",
+                        "align": "center",
+                        "buttons": [{"text": t("btn.try_now", lang), "switch_inline_query_current_chat": switch_q}],
+                    },
+                ]),
+            ))
+
+        results.append(InlineQueryResultArticle(
+            id=str(uuid4()),
+            title=t("inline.ig_title", lang),
+            description=t("inline.ig_desc", lang),
+            thumbnail_url=ICONS["instagram"],
+            thumbnail_width=INLINE_THUMBNAIL_SIZE,
+            thumbnail_height=INLINE_THUMBNAIL_SIZE,
+            input_message_content=CustomInputRichMessageContent([
+                {"type": "heading", "size": 1, "text": t("inline.ig_heading", lang)},
+                {"type": "paragraph", "text": t("inline.ig_body", lang)},
+                {
+                    "type": "buttons",
+                    "align": "center",
+                    "buttons": [{"text": t("btn.open_ig", lang), "url": INSTAGRAM_URL}],
+                },
+            ]),
+        ))
+
+        results.append(InlineQueryResultArticle(
+            id=str(uuid4()),
+            title=t("inline.gh_title", lang),
+            description=t("inline.gh_desc", lang),
+            thumbnail_url=ICONS["github"],
+            thumbnail_width=INLINE_THUMBNAIL_SIZE,
+            thumbnail_height=INLINE_THUMBNAIL_SIZE,
+            input_message_content=CustomInputRichMessageContent([
+                {"type": "heading", "size": 1, "text": t("inline.gh_heading", lang)},
+                {"type": "paragraph", "text": t("inline.gh_body", lang)},
+                {
+                    "type": "buttons",
+                    "align": "center",
+                    "buttons": [{"text": t("btn.open_repo", lang), "url": GITHUB_REPO_URL}],
+                },
+            ]),
+        ))
+
+        await iq.answer(results, cache_time=0, is_personal=True)
+        return
+
+    q_low = query.lower()
+
+    if q_low.startswith("i:"):
+        search_term = query[2:].strip().lower()
+        for canteen in CANTEENS_FULL:
+            c_name = canteen["name"]
+            if not search_term or search_term in c_name.lower():
+                seats = canteen.get("seats", t("common.na", lang))
+                blocks, _, _ = build_canteen_info_rich_message(canteen, lang=lang, today_date=now_dt.date())
+                results.append(InlineQueryResultArticle(
+                    id=str(uuid4()),
+                    title=t("common.canteen_info_title", lang, name=c_name),
+                    description=t("common.capacity_line", lang, seats=seats),
+                    thumbnail_url=ICONS["mensa"],
+                    thumbnail_width=INLINE_THUMBNAIL_SIZE,
+                    thumbnail_height=INLINE_THUMBNAIL_SIZE,
+                    input_message_content=CustomInputRichMessageContent(blocks),
+                ))
+        button = None if results else InlineQueryResultsButton(text=t("inline.no_canteen", lang), start_parameter="help")
+        await iq.answer(results, cache_time=0, is_personal=True, button=button)
+        return
+
+    if q_low.startswith("t:"):
+        search_term = query[2:].strip()
+        if not search_term:
+            blocks_all_rates, _, _ = build_all_rates_rich_message(lang=lang)
+            results.append(InlineQueryResultArticle(
+                id=str(uuid4()),
+                title=t("inline.rates_table_title", lang),
+                description=t("inline.rates_table_desc", lang),
+                thumbnail_url=ICONS["table"],
+                thumbnail_width=INLINE_THUMBNAIL_SIZE,
+                thumbnail_height=INLINE_THUMBNAIL_SIZE,
+                input_message_content=CustomInputRichMessageContent(blocks_all_rates),
+            ))
+            await iq.answer(results, cache_time=0, is_personal=True)
+            return
+
+        try:
+            isee_val: Optional[float] = None
+            band: Optional[Dict[str, Any]] = None
+            scholarship_keywords = ("borsa", "dsu", "borsista", "scholarship", "gratis", "free", "idoneo")
+            if any(k in search_term.lower() for k in scholarship_keywords):
+                band = next((r for r in RATES if r.get("scholarship") is True), None)
+            else:
+                isee_val = float(search_term.replace(",", "."))
+                band = get_rates_for_isee(isee_val)
+
+            if band:
+                blocks_rate, _, _ = build_rate_rich_message(band, isee_val=isee_val, lang=lang)
+                for key in ("pasto_completo", "pasto_ridotto_a", "pasto_ridotto_b", "pasto_ridotto_c"):
+                    results.append(InlineQueryResultArticle(
+                        id=str(uuid4()),
+                        title=localize_meal_combo_label(key, lang),
+                        description=format_price(band.get(key), lang),
+                        thumbnail_url=ICONS["money"],
+                        thumbnail_width=INLINE_THUMBNAIL_SIZE,
+                        thumbnail_height=INLINE_THUMBNAIL_SIZE,
+                        input_message_content=CustomInputRichMessageContent(blocks_rate),
+                    ))
+            else:
+                button = InlineQueryResultsButton(text=t("inline.invalid_number", lang), start_parameter="help")
+                await iq.answer([], cache_time=0, is_personal=True, button=button)
+                return
+        except ValueError:
+            button = InlineQueryResultsButton(text=t("inline.invalid_number", lang), start_parameter="help")
+            await iq.answer([], cache_time=0, is_personal=True, button=button)
+            return
+
+        await iq.answer(results, cache_time=0, is_personal=True)
+        return
+
+    if not q_low.startswith("p:"):
+        return
+
+    search_term = query[2:].strip().lower()
+    today_date = now_dt.date()
+    seen_dishes = set()
+    matched_entries: List[Tuple[str, str, int, Optional[int]]] = []
+
+    for date_str in sorted(MENU.keys()):
+        if len(matched_entries) >= 49:
+            break
+        try:
+            menu_date = datetime.strptime(date_str, "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        if menu_date < today_date:
+            continue
+        days_diff = (menu_date - today_date).days
+        day_menu = MENU.get(date_str)
+        if not isinstance(day_menu, dict):
+            continue
+
+        for meal in ("Pranzo", "Cena"):
+            meal_data = day_menu.get(meal)
+            if not isinstance(meal_data, dict):
+                continue
+            for dishes in meal_data.values():
+                if not isinstance(dishes, list):
+                    continue
+                for dish in dishes:
+                    if len(matched_entries) >= 49:
+                        break
+                    dish_str = dish.get("name", "") if isinstance(dish, dict) else str(dish)
+                    if search_term not in dish_str.lower():
+                        continue
+                    clean_dish_name = dish_str.strip().upper()
+                    if clean_dish_name in seen_dishes:
+                        continue
+                    seen_dishes.add(clean_dish_name)
+
+                    date_fmt = format_date_label(datetime.combine(menu_date, dt_time(12, 0)), lang)
+                    meal_short = t("common.meal_short_lunch" if meal == "Pranzo" else "common.meal_short_dinner", lang)
+                    desc = t("inline.dish_desc", lang, date=date_fmt, meal=meal_short)
+                    if isinstance(dish, dict) and dish.get("available_at"):
+                        c_desc = ", ".join(c.replace("Mensa ", "").upper() for c in dish["available_at"])
+                        desc = f"{desc}\n{c_desc}"
+                    dsu_id = dish.get("dsu_piatto_id") if isinstance(dish, dict) else None
+                    matched_entries.append((clean_dish_name, desc, days_diff, dsu_id))
+
+    # Fetch parallelo degli ingredienti (solo sui primi 12 risultati per restare sotto il timeout inline)
+    details_list: List[Optional[Dict[str, Any]]] = [None] * len(matched_entries)
+    if ENABLE_WORKER_API and matched_entries:
+        fetch_limit = min(len(matched_entries), 12)
+        sem = asyncio.Semaphore(6)
+
+        async def _bounded_fetch(lookup_key: str) -> Optional[Dict[str, Any]]:
+            async with sem:
+                return await fetch_dish_details_from_worker(lookup_key, lang=lang, timeout=1.5)
+
+        fetched = await asyncio.gather(
+            *[
+                _bounded_fetch(str(dsu_id) if dsu_id else name)
+                for name, _, _, dsu_id in matched_entries[:fetch_limit]
+            ],
+            return_exceptions=True,
         )
+        for idx, res in enumerate(fetched):
+            if isinstance(res, dict):
+                details_list[idx] = res
+
+    for (clean_dish_name, desc, days_diff, dsu_id), dish_details in zip(matched_entries, details_list):
+        dish_blocks, _, _ = build_dish_rich_message(
+            clean_dish_name,
+            lang=lang,
+            today_date=today_date,
+            dish_details=dish_details,
+            dish_id=dsu_id,
+        )
+        results.append(InlineQueryResultArticle(
+            id=str(uuid4()),
+            title=clean_dish_name,
+            description=desc,
+            thumbnail_url=get_number_badge_url(days_diff),
+            thumbnail_width=INLINE_THUMBNAIL_SIZE,
+            thumbnail_height=INLINE_THUMBNAIL_SIZE,
+            input_message_content=CustomInputRichMessageContent(dish_blocks),
+        ))
+
+    button = None if results else InlineQueryResultsButton(text=t("inline.no_dish", lang), start_parameter="help")
+    await iq.answer(results, cache_time=5, is_personal=True, button=button)
+
+
+async def bot_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Error handler globale obbligatorio: logga Conflict, errori di rete e eccezioni."""
+    err = context.error
+    if isinstance(err, Conflict):
+        logger.warning(f"Conflitto polling Telegram (altra istanza attiva?): {err}")
+        return
+    if isinstance(err, (NetworkError, TimedOut)):
+        logger.warning(f"Errore di rete temporaneo Telegram: {err}")
+        return
+    logger.exception(f"Eccezione non gestita durante l'elaborazione dell'update {update}: {err}")
+
+
+# ==============================================================================
+# 7. LIFECYCLE (POST_INIT, POST_SHUTDOWN, MAIN)
+# ==============================================================================
 
 async def post_init(application: Application) -> None:
-    """Inizializza i comandi del bot: standard nelle chat private, effimeri nei gruppi."""
+    """Registra comandi multilingua per scope, avvia refresh dati opzionale e keep-alive."""
     try:
-        # Comandi per le chat private
-        await application.bot.set_my_commands(
-            commands=[
-                BotCommand("start", "Messaggio di benvenuto"),
-                BotCommand("menu", "Menù di oggi"),
-                BotCommand("links", "Link utili DSU e contatti")
-            ],
-            scope=BotCommandScopeAllPrivateChats()
-        )
-        # Comandi effimeri per le chat di gruppo (visibili solo all'utente che li usa)
-        try:
-            await application.bot._post(
-                "setMyCommands",
-                data={
-                    "commands": [
-                        {"command": "start", "description": "Messaggio di benvenuto", "is_ephemeral": True},
-                        {"command": "menu", "description": "Menù di oggi", "is_ephemeral": True},
-                        {"command": "links", "description": "Link utili DSU e contatti", "is_ephemeral": True}
-                    ],
-                    "scope": {"type": "all_group_chats"}
-                }
-            )
-        except Exception as e_eph:
-            logger.warning(f"Comandi effimeri per gruppi non supportati ({e_eph}), rimuovo comandi gruppi.")
+        for lang_code in SUPPORTED_LANGS:
+            priv_cmds = [
+                BotCommand("start", t("cmd.start", lang_code)),
+                BotCommand("menu", t("cmd.menu", lang_code)),
+                BotCommand("settings", t("cmd.settings", lang_code)),
+                BotCommand("links", t("cmd.links", lang_code)),
+            ]
             await application.bot.set_my_commands(
-                commands=[],
-                scope=BotCommandScopeAllGroupChats()
+                commands=priv_cmds,
+                scope=BotCommandScopeAllPrivateChats(),
+                language_code=lang_code,
             )
+            if lang_code == DEFAULT_LANG:
+                await application.bot.set_my_commands(
+                    commands=priv_cmds,
+                    scope=BotCommandScopeAllPrivateChats(),
+                )
+                grp_cmds_ephemeral = [
+                    {"command": "start", "description": t("cmd.start", DEFAULT_LANG), "is_ephemeral": True},
+                    {"command": "menu", "description": t("cmd.menu", DEFAULT_LANG), "is_ephemeral": True},
+                    {"command": "links", "description": t("cmd.links", DEFAULT_LANG), "is_ephemeral": True},
+                ]
+                try:
+                    await application.bot._post(
+                        "setMyCommands",
+                        data={"commands": grp_cmds_ephemeral, "scope": {"type": "all_group_chats"}},
+                    )
+                except Exception as e_eph:
+                    logger.warning(f"Comandi effimeri per gruppi non supportati ({e_eph}), rimuovo comandi gruppi.")
+                    await application.bot.set_my_commands(
+                        commands=[],
+                        scope=BotCommandScopeAllGroupChats(),
+                    )
     except Exception as e:
         logger.warning(f"Configurazione set_my_commands fallita: {e}")
 
-async def self_ping(context: ContextTypes.DEFAULT_TYPE):
-    """Pinga il server per evitare che vada in sleep su Render."""
-    url = os.environ.get("RENDER_EXTERNAL_URL")
-    if url:
+    if ENABLE_WORKER_API:
         try:
-            logger.info(f"Pinging {url}...")
-            await asyncio.to_thread(requests.get, url, timeout=10)
+            await refresh_data_from_worker(force=True)
         except Exception as e:
-            logger.error(f"Ping fallito: {e}")
+            logger.warning(f"Bootstrap iniziale dal Worker fallito: {e}")
+        start_data_refresh_task()
+
+    start_keepalive_task()
+
+
+async def post_shutdown(application: Application) -> None:
+    """Ferma refresh dati, keep-alive, chiude il client httpx e spegne l'healthcheck HTTP."""
+    global _BOT_POLLING_ACTIVE, _http_client
+    _BOT_POLLING_ACTIVE = False
+    await stop_data_refresh_task()
+    await stop_keepalive_task()
+    if _http_client and not _http_client.is_closed:
+        await _http_client.aclose()
+        _http_client = None
+    await asyncio.to_thread(stop_healthcheck_server)
+
 
 def main() -> None:
-    """Avvia il bot."""
-    # Recupera il token dalle variabili d'ambiente (GitHub Secrets)
-    token = os.getenv("BOT_TOKEN")
-    
-    if not token:
-        logger.error("Errore: La variabile d'ambiente BOT_TOKEN non è impostata.")
-        print("Per favore imposta la variabile d'ambiente BOT_TOKEN.")
-        return
+    """Avvia il bot con configurazione sicura da variabili d'ambiente."""
+    global TELEGRAM_TOKEN, BOT_SECRET, _BOT_POLLING_ACTIVE
 
-    # Risoluzione problema timezone per APScheduler e setup applicazione
-    # Rimosso .job_queue(None) per permettere l'uso di run_repeating per il ping
-    application = Application.builder().token(token).post_init(post_init).build()
+    token = (
+        TELEGRAM_TOKEN
+        or os.environ.get("TELEGRAM_TOKEN")
+        or os.environ.get("BOT_TOKEN")
+        or ""
+    ).strip()
+    if not token:
+        logger.error(
+            "ERRORE CRITICO: TELEGRAM_TOKEN non trovato nell'ambiente! "
+            "Imposta 'TELEGRAM_TOKEN' (o 'BOT_TOKEN')."
+        )
+        sys.exit(1)
+
+    secret = (BOT_SECRET or os.environ.get("BOT_SECRET") or "").strip()
+    if not ENABLE_WORKER_API:
+        logger.error(
+            "ERRORE CRITICO: CLOUDFLARE_WORKER_URL mancante o ENABLE_WORKER_API=0! "
+            "I file locali in data/ non sono più supportati."
+        )
+        sys.exit(1)
+    if not secret:
+        logger.error(
+            "ERRORE CRITICO: BOT_SECRET non trovato nell'ambiente! "
+            "Imposta 'BOT_SECRET' (non viene più usato TELEGRAM_TOKEN come fallback)."
+        )
+        sys.exit(1)
+
+    TELEGRAM_TOKEN = token
+    BOT_SECRET = secret
+
+    _BOT_POLLING_ACTIVE = True
+    start_healthcheck_server()
+
+    application = (
+        Application.builder()
+        .token(token)
+        .post_init(post_init)
+        .post_shutdown(post_shutdown)
+        .build()
+    )
+    application.add_error_handler(bot_error_handler)
 
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("menu", menu_command))
+    application.add_handler(CommandHandler("settings", settings_command))
     application.add_handler(CommandHandler("links", links_command))
-    canteen_names = [re.escape(c.replace("Mensa ", "").upper()) for c in CANTEENS.values()]
-    canteen_pattern = f"^(?i)({'|'.join(canteen_names)})$"
-    application.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.Regex(canteen_pattern), handle_canteen_text_message))
-    
-    # Risposta effimera alle menzioni o evocazioni del bot nei gruppi
-    application.add_handler(MessageHandler(
-        filters.ChatType.GROUPS & (filters.Entity("mention") | filters.Regex(r"(?i)@cibounipibot")),
-        handle_group_mention
-    ))
 
+    # Registrato sempre (match dinamico su CANTEENS, caricati dal Worker in post_init)
+    application.add_handler(
+        MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, handle_canteen_text_message)
+    )
+
+    application.add_handler(
+        MessageHandler(
+            filters.ChatType.GROUPS & (filters.Entity("mention") | filters.Regex(rf"(?i)@{re.escape(BOT_USERNAME)}")),
+            handle_group_mention,
+        )
+    )
     application.add_handler(CallbackQueryHandler(button_handler))
     application.add_handler(InlineQueryHandler(inline_query))
 
-    # Configurazione Webhook (per Render) o Polling (locale)
-    PORT = int(os.environ.get("PORT", "8443"))
-    WEBHOOK_URL = os.environ.get("RENDER_EXTERNAL_URL")
-
-    if WEBHOOK_URL:
-        logger.info(f"Avvio in modalità WEBHOOK su porta {PORT}")
-        
-        # Avvia il ping periodico ogni 14 minuti (840 secondi)
-        if application.job_queue:
-            application.job_queue.run_repeating(self_ping, interval=840, first=60)
-        else:
-            logger.error("JobQueue non disponibile! Il self-ping non funzionerà.")
-
+    if USE_WEBHOOK and resolve_keepalive_url():
+        port = int(os.environ.get("PORT", "8443"))
+        webhook_base = resolve_keepalive_url().rstrip("/")
+        logger.info(f"Avvio {BOT_SERVICE_NAME} in modalità WEBHOOK su porta {port}")
         try:
             application.run_webhook(
                 listen="0.0.0.0",
-                port=PORT,
+                port=port,
                 url_path=token,
-                webhook_url=f"{WEBHOOK_URL}/{token}"
+                webhook_url=f"{webhook_base}/{token}",
+                allowed_updates=Update.ALL_TYPES,
             )
-        except Exception as e:
-            logger.critical(f"Errore critico durante l'avvio del webhook: {e}")
-            raise e
-    else:
-        logger.info("Avvio in modalità POLLING")
+        finally:
+            _BOT_POLLING_ACTIVE = False
+        return
+
+    logger.info(f"Avvio {BOT_SERVICE_NAME} in modalità POLLING...")
+    try:
         application.run_polling(allowed_updates=Update.ALL_TYPES)
-        
+    finally:
+        _BOT_POLLING_ACTIVE = False
+
+
 if __name__ == "__main__":
     main()
