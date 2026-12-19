@@ -97,6 +97,7 @@ ENABLE_WORKER_API = bool(CLOUDFLARE_WORKER_URL) and os.environ.get("ENABLE_WORKE
     "false",
     "no",
 )
+HOLIDAY_NOTICE_DAYS_AHEAD = int(os.environ.get("HOLIDAY_NOTICE_DAYS_AHEAD", "30"))
 
 # --- Link & Canali ---
 INSTAGRAM_HANDLE = os.environ.get("INSTAGRAM_HANDLE", "cibounipibot").lstrip("@").strip()
@@ -855,15 +856,23 @@ def get_holiday_note(canteen_id: str, date_obj, lang: str = DEFAULT_LANG) -> str
     return ""
 
 
-def get_future_closures_text(canteen_id: str, target_date, lang: str = DEFAULT_LANG) -> str:
+def get_future_closures_text(
+    canteen_id: str,
+    target_date,
+    lang: str = DEFAULT_LANG,
+    max_days_ahead: Optional[int] = None,
+) -> str:
     """Restituisce gli avvisi localizzati sulle chiusure/variazioni attive o future per la mensa."""
     lang_norm = resolve_lang(lang)
+    horizon = target_date + timedelta(days=max_days_ahead) if max_days_ahead is not None else None
     lines: List[str] = []
     for f_period in FESTE.get(canteen_id, []):
         try:
             start_date = datetime.strptime(f_period["start_date"], "%Y-%m-%d").date()
             end_date = datetime.strptime(f_period["end_date"], "%Y-%m-%d").date()
             if end_date < target_date:
+                continue
+            if horizon is not None and start_date > horizon:
                 continue
             status = f_period.get("status", "normal")
             note = str(
@@ -1518,8 +1527,19 @@ def build_menu_selection_rich_message(
         {"type": "heading", "size": 1, "text": t("menu.select_title", lang_norm)},
         {"type": "paragraph", "text": t("menu.select_intro", lang_norm)},
         {"type": "table", "cells": table_cells},
-        {"type": "buttons", "align": "center", "buttons": canteen_buttons},
     ]
+    notice_table, notice_fb = _build_closures_notice_table(lang_norm, ref_date)
+    if notice_table is not None:
+        blocks.append({
+            "type": "details",
+            "summary": t("closures_notice.title", lang_norm),
+            "blocks": [
+                {"type": "paragraph", "text": t("closures_notice.intro", lang_norm)},
+                notice_table,
+            ],
+        })
+        fb_rows.extend(["", f"*{_escape_md(t('closures_notice.title', lang_norm))}*", *notice_fb])
+    blocks.append({"type": "buttons", "align": "center", "buttons": canteen_buttons})
     return _ui_cache_set(cache_key, (blocks, "\n".join(fb_rows), get_canteen_selection_keyboard(lang_norm)))  # type: ignore[return-value]
 
 
@@ -2296,6 +2316,67 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             is_group=True,
             message_thread_id=thread_id,
         )
+
+
+def _build_closures_notice_table(
+    lang_norm: str,
+    ref_date=None,
+    max_days_ahead: Optional[int] = HOLIDAY_NOTICE_DAYS_AHEAD,
+) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    """Costruisce dinamicamente da D1 (FESTE) la tabella Rich delle chiusure attive o imminenti."""
+    today = ref_date or now_rome().date()
+    table_rows: List[List[Dict[str, Any]]] = [[
+        {"text": t("common.col_canteen", lang_norm), "is_header": True, "align": "left"},
+        {"text": t("closures_notice.col_status", lang_norm), "is_header": True, "align": "left"},
+    ]]
+    fb_rows: List[str] = []
+    for c_id, c_name in sorted(CANTEENS.items(), key=lambda x: x[1]):
+        desc = get_future_closures_text(c_id, today, lang_norm, max_days_ahead=max_days_ahead)
+        if not desc:
+            continue
+        table_rows.append([
+            {"text": c_name, "align": "left"},
+            {"text": desc, "align": "left"},
+        ])
+        fb_rows.append(f"• *{_escape_md(c_name)}*: {_escape_md(desc.replace(chr(10), ' | '))}")
+    if len(table_rows) <= 1:
+        return None, []
+    return {"type": "table", "cells": table_rows}, fb_rows
+
+
+def build_closures_broadcast_rich_message(
+    lang: str = DEFAULT_LANG,
+    today_date=None,
+    max_days_ahead: Optional[int] = HOLIDAY_NOTICE_DAYS_AHEAD,
+) -> Tuple[list, str, Optional[InlineKeyboardMarkup]]:
+    """Costruisce dinamicamente da D1 (FESTE) il Rich Message delle chiusure/variazioni programmate."""
+    lang_norm = resolve_lang(lang)
+    ref_date = today_date or now_rome().date()
+    cache_key = ("closures_broadcast", _DATA_VERSION, ref_date.isoformat(), max_days_ahead, lang_norm)
+    cached = _ui_cache_get(cache_key)
+    if cached is not None:
+        return cached
+
+    table_block, notice_fb = _build_closures_notice_table(lang_norm, ref_date, max_days_ahead=max_days_ahead)
+    blocks: list = [
+        {"type": "heading", "size": 1, "text": t("closures_notice.title", lang_norm)},
+        {"type": "paragraph", "text": t("closures_notice.intro", lang_norm)},
+    ]
+    fb_lines = [
+        f"*{_escape_md(t('closures_notice.title', lang_norm))}*",
+        "",
+        t("closures_notice.intro", lang_norm),
+        "",
+    ]
+    if table_block is not None:
+        blocks.append(table_block)
+        fb_lines.extend(notice_fb)
+    blocks.extend([
+        {"type": "divider"},
+        {"type": "paragraph", "text": t("closures_notice.footer", lang_norm)},
+    ])
+    fb_lines.extend(["", t("closures_notice.footer", lang_norm)])
+    return _ui_cache_set(cache_key, (blocks, "\n".join(fb_lines), None))
 
 
 async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

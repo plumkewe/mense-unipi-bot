@@ -174,5 +174,10 @@
   "inline.no_dish": "No dish found",
   "inline.dish_desc": "{date} | {meal}",
 
+  "closures_notice.title": "SCHEDULED CLOSURES AND CHANGES",
+  "closures_notice.intro": "Currently scheduled canteen closures and opening hour changes:",
+  "closures_notice.col_status": "STATUS / HOURS",
+  "closures_notice.footer": "Always check hours and updates inside the bot with /menu or on DSU Toscana channels.",
+
   "errors.generic": "A temporary error occurred. Please try again shortly."
 }

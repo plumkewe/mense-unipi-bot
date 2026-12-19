@@ -1388,6 +1388,28 @@ export default {
         return jsonResponse({ ok: true, telegram_id: tid, lang: finalLang });
       }
 
+      if (path === "/api/admin/users" && request.method === "GET") {
+        if (!isAuthorized(request, env)) return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+        const activeOnly = url.searchParams.get("active_only") !== "0";
+        const where = activeOnly ? "WHERE telegram_id > 0 AND is_active = 1" : "WHERE telegram_id > 0";
+        const { results } = await db
+          .prepare(`SELECT telegram_id, lang, is_active FROM user_profiles ${where} ORDER BY telegram_id`)
+          .all();
+        return jsonResponse({ ok: true, users: results || [] });
+      }
+
+      if (path === "/api/admin/users/deactivate" && request.method === "POST") {
+        if (!isAuthorized(request, env)) return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+        const body = await request.json();
+        const tid = parseInt(String(body.telegram_id ?? ""), 10);
+        if (!Number.isFinite(tid) || tid <= 0) return jsonResponse({ ok: false, error: "invalid_telegram_id" }, 400);
+        await db
+          .prepare("UPDATE user_profiles SET is_active = 0, updated_at_ms = ? WHERE telegram_id = ?")
+          .bind(Date.now(), tid)
+          .run();
+        return jsonResponse({ ok: true, telegram_id: tid, is_active: 0 });
+      }
+
       if (path === "/api/admin/scrape" && request.method === "POST") {
         if (!isAuthorized(request, env)) return jsonResponse({ ok: false, error: "unauthorized" }, 401);
         const site = url.searchParams.get("site") || null;
