@@ -135,7 +135,7 @@ HTTP_MAX_CONNECTIONS = int(os.environ.get("HTTP_MAX_CONNECTIONS", "30"))
 HTTP_MAX_KEEPALIVE = int(os.environ.get("HTTP_MAX_KEEPALIVE", "15"))
 DATA_CACHE_TTL_SECONDS = int(os.environ.get("DATA_CACHE_TTL_SECONDS", "86400"))
 DAILY_REFRESH_HOUR = int(os.environ.get("DAILY_REFRESH_HOUR", "0"))
-DAILY_REFRESH_MINUTE = int(os.environ.get("DAILY_REFRESH_MINUTE", "0"))
+DAILY_REFRESH_MINUTE = int(os.environ.get("DAILY_REFRESH_MINUTE", "15"))
 UI_CACHE_MAX_SIZE = int(os.environ.get("UI_CACHE_MAX_SIZE", "300"))
 USER_CACHE_MAX_SIZE = int(os.environ.get("USER_CACHE_MAX_SIZE", "800"))
 
@@ -1701,6 +1701,32 @@ def _format_menu_fallback_text(
     return "\n".join(lines)
 
 
+def _build_ingredients_table_block(
+    ingredients: List[Dict[str, Any]],
+    lang_norm: str,
+) -> Tuple[Dict[str, Any], List[str]]:
+    """Costruisce la tabella Rich condivisa degli ingredienti (INGREDIENTE | NOTE) e le righe fallback."""
+    ing_rows: List[List[Dict[str, Any]]] = [[
+        {"text": t("dish.col_ingredient", lang_norm), "is_header": True, "align": "left"},
+        {"text": t("dish.col_notes", lang_norm), "is_header": True, "align": "center"},
+    ]]
+    fb_ing_lines: List[str] = []
+    for ing in ingredients:
+        ing_name = str(ing.get("name") or "").strip()
+        flags: List[str] = []
+        if ing.get("has_allergen"):
+            flags.append(t("dish.flag_allergen", lang_norm))
+        if ing.get("has_datasheet"):
+            flags.append(t("dish.flag_datasheet", lang_norm))
+        note_label = ", ".join(flags) if flags else t("dish.flag_none", lang_norm)
+        ing_rows.append([
+            {"text": ing_name, "align": "left"},
+            {"text": note_label, "align": "center"},
+        ])
+        fb_ing_lines.append(f"{ing_name} ({note_label})" if flags else ing_name)
+    return {"type": "table", "cells": ing_rows}, fb_ing_lines
+
+
 def build_canteen_rich_message(
     canteen_id: str,
     date_str: str,
@@ -1824,18 +1850,8 @@ def build_canteen_rich_message(
                     if ings:
                         _flush_pending_plain()
                         has_any_ingredients = True
-                        ing_parts: List[str] = []
-                        for ing in ings:
-                            label = ing["name"]
-                            if ing.get("has_allergen"):
-                                label = f"{label} ({t('dish.flag_allergen', lang_norm)})"
-                            ing_parts.append(label)
-                        detail_blocks: List[Dict[str, Any]] = [
-                            {
-                                "type": "paragraph",
-                                "text": f"{t('dish.ingredients_summary', lang_norm, count=len(ings))}: {', '.join(ing_parts)}",
-                            }
-                        ]
+                        ing_table_block, _ = _build_ingredients_table_block(ings, lang_norm)
+                        detail_blocks: List[Dict[str, Any]] = [ing_table_block]
                         if d_link:
                             detail_blocks.append({
                                 "type": "paragraph",
@@ -1959,30 +1975,12 @@ def build_dish_rich_message(
 
     ingredients = (dish_details or {}).get("ingredients") or []
     if ingredients:
-        ing_rows: List[List[Dict[str, Any]]] = [[
-            {"text": t("dish.col_ingredient", lang_norm), "is_header": True, "align": "left"},
-            {"text": t("dish.col_notes", lang_norm), "is_header": True, "align": "center"},
-        ]]
-        fb_ing_lines: List[str] = []
-        for ing in ingredients:
-            ing_name = str(ing.get("name") or "").strip()
-            flags: List[str] = []
-            if ing.get("has_allergen"):
-                flags.append(t("dish.flag_allergen", lang_norm))
-            if ing.get("has_datasheet"):
-                flags.append(t("dish.flag_datasheet", lang_norm))
-            note_label = ", ".join(flags) if flags else t("dish.flag_none", lang_norm)
-            ing_rows.append([
-                {"text": ing_name, "align": "left"},
-                {"text": note_label, "align": "center"},
-            ])
-            fb_ing_lines.append(f"{ing_name} ({note_label})" if flags else ing_name)
-
+        ing_table_block, fb_ing_lines = _build_ingredients_table_block(ingredients, lang_norm)
         blocks.append({
             "type": "details",
             "summary": t("dish.ingredients_summary", lang_norm, count=len(ingredients)),
             "blocks": [
-                {"type": "table", "cells": ing_rows},
+                ing_table_block,
                 {"type": "paragraph", "text": t("dish.disclaimer_short", lang_norm)},
             ],
         })

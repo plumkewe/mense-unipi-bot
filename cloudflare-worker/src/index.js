@@ -299,15 +299,47 @@ function extractDsuPiattoId(path) {
 // ============================================================================
 
 async function initDsuSession(canteenUrl) {
-  const res = await fetch(canteenUrl, {
-    headers: {
-      "User-Agent": "Mozilla/5.0 (compatible; mense-unipi-worker/1.0)",
-    },
-  });
-  const cookies = typeof res.headers.getSetCookie === "function"
-    ? res.headers.getSetCookie()
-    : (res.headers.get("set-cookie") ? [res.headers.get("set-cookie")] : []);
-  return cookies.map((c) => c.split(";")[0]).filter(Boolean).join("; ");
+  const cookieMap = new Map();
+  let currentUrl = canteenUrl;
+
+  const absorbCookies = (res) => {
+    const rawCookies = typeof res.headers.getSetCookie === "function"
+      ? res.headers.getSetCookie()
+      : (res.headers.get("set-cookie") ? [res.headers.get("set-cookie")] : []);
+    for (const raw of rawCookies) {
+      const parts = String(raw || "").split(";").map((p) => p.trim());
+      if (!parts[0] || !parts[0].includes("=")) continue;
+      const eqIdx = parts[0].indexOf("=");
+      const name = parts[0].slice(0, eqIdx).trim();
+      const val = parts[0].slice(eqIdx + 1).trim();
+      const isDelete = parts.slice(1).some((attr) => /^max-age\s*=\s*0$/i.test(attr)) || val === "" || val === "a%3A0%3A%7B%7D";
+      if (isDelete) {
+        cookieMap.delete(name);
+      } else {
+        cookieMap.set(name, val);
+      }
+    }
+  };
+
+  for (let hop = 0; hop < 5; hop++) {
+    const cookieHeader = Array.from(cookieMap.entries()).map(([k, v]) => `${k}=${v}`).join("; ");
+    const res = await fetch(currentUrl, {
+      redirect: "manual",
+      headers: {
+        "User-Agent": "Mozilla/5.0 (compatible; mense-unipi-worker/1.0)",
+        ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+      },
+    });
+    absorbCookies(res);
+    const location = res.headers.get("location");
+    if (res.status >= 300 && res.status < 400 && location) {
+      currentUrl = new URL(location, currentUrl).toString();
+      continue;
+    }
+    break;
+  }
+
+  return Array.from(cookieMap.entries()).map(([k, v]) => `${k}=${v}`).join("; ");
 }
 
 async function fetchDsuWeek(dsuBaseUrl, cookieHeader, timestampSec, tipoMenuId) {
@@ -329,7 +361,7 @@ async function fetchDsuWeek(dsuBaseUrl, cookieHeader, timestampSec, tipoMenuId) 
   return res.json();
 }
 
-async function runMenuScrape(env, targetSite = null) {
+async function runMenuScrape(env, targetSite = null, targetCanteenId = null) {
   const db = env.DB;
   const startedMs = Date.now();
   const dsuBaseUrl = String(env.DSU_BASE_URL || "https://canteen.dsutoscana.cloud").replace(/\/+$/, "");
@@ -337,28 +369,57 @@ async function runMenuScrape(env, targetSite = null) {
   const { dateIso: todayIso } = getRomeNowParts(new Date(startedMs));
   const startMonday = getMondayIso(todayIso);
 
-  const siteFilter = targetSite ? "AND site_id = ?" : "";
+  const clauses = ["is_active = 1", "menu_url IS NOT NULL"];
+  const params = [];
+  if (targetSite) {
+    clauses.push("site_id = ?");
+    params.push(targetSite);
+  }
+  if (targetCanteenId) {
+    clauses.push("canteen_id = ?");
+    params.push(targetCanteenId);
+  }
   const canteensQuery = db.prepare(
-    `SELECT canteen_id, site_id, name, menu_url, tipo_menu_id FROM canteens WHERE is_active = 1 AND menu_url IS NOT NULL ${siteFilter} ORDER BY site_id, sort_order`
+    `SELECT canteen_id, site_id, name, menu_url, tipo_menu_id FROM canteens WHERE ${clauses.join(" AND ")} ORDER BY site_id, sort_order`
   );
-  const { results: canteens } = targetSite
-    ? await canteensQuery.bind(targetSite).all()
+  const { results: canteens } = params.length > 0
+    ? await canteensQuery.bind(...params).all()
     : await canteensQuery.all();
 
   // Aggrega per site_id -> date_iso -> meal_type -> course -> Map(nameNorm -> item)
   const aggregated = new Map();
+  const failedSites = new Set();
+  const sitesWithData = new Set();
   let errorMsg = null;
 
+  // Ogni mensa ha il proprio tipo_menu_id DSU (es. Pisa: martiri=3, betti=4, cammeo=6).
+  // Con targetCanteenId valorizzato, una singola invocazione usa ~15 fetch (ben sotto il limite Free di 50).
+  const groups = new Map();
   for (const canteen of canteens || []) {
+    const tipoId = canteen.tipo_menu_id || 3;
+    const gKey = `${canteen.site_id}|${tipoId}`;
+    if (!groups.has(gKey)) {
+      groups.set(gKey, {
+        site_id: canteen.site_id,
+        tipo_menu_id: tipoId,
+        primary: canteen,
+        canteens: [],
+      });
+    }
+    groups.get(gKey).canteens.push(canteen);
+  }
+
+  for (const group of groups.values()) {
+    const primary = group.primary;
     try {
-      const cookie = await initDsuSession(canteen.menu_url);
+      const cookie = await initDsuSession(primary.menu_url);
       let currentMonday = startMonday;
       let emptyStreak = 0;
 
       for (let w = 0; w < 24; w++) {
         const [y, m, d] = currentMonday.split("-").map((x) => parseInt(x, 10));
         const tsSec = Math.floor(Date.UTC(y, m - 1, d, 12, 0, 0) / 1000);
-        const data = await fetchDsuWeek(dsuBaseUrl, cookie, tsSec, canteen.tipo_menu_id || 3);
+        const data = await fetchDsuWeek(dsuBaseUrl, cookie, tsSec, group.tipo_menu_id);
 
         let weekHasData = false;
         if (data && data.status === "success" && data.visualizzazione_settimanale) {
@@ -375,7 +436,8 @@ async function runMenuScrape(env, targetSite = null) {
               for (const [courseKey, dishes] of Object.entries(coursesObj)) {
                 if (!Array.isArray(dishes) || dishes.length === 0) continue;
                 weekHasData = true;
-                const dayKey = `${canteen.site_id}|${dateIso}|${mealType}`;
+                const dayKey = `${group.site_id}|${dateIso}|${mealType}`;
+                sitesWithData.add(group.site_id);
                 if (!aggregated.has(dayKey)) aggregated.set(dayKey, {});
                 const coursesMap = aggregated.get(dayKey);
                 if (!coursesMap[courseKey]) coursesMap[courseKey] = new Map();
@@ -395,8 +457,10 @@ async function runMenuScrape(env, targetSite = null) {
                     });
                   }
                   const entry = dMap.get(nNorm);
-                  entry.available_at.add(canteen.name);
-                  entry.canteen_ids.add(canteen.canteen_id);
+                  for (const c of group.canteens) {
+                    entry.available_at.add(c.name);
+                    entry.canteen_ids.add(c.canteen_id);
+                  }
                   if (!entry.path && dish.path) entry.path = dish.path;
                   if (!entry.dsu_piatto_id && dish.path) entry.dsu_piatto_id = extractDsuPiattoId(dish.path);
                 }
@@ -415,7 +479,8 @@ async function runMenuScrape(env, targetSite = null) {
         currentMonday = addDaysIso(currentMonday, 7);
       }
     } catch (e) {
-      errorMsg = `${canteen.canteen_id}: ${e.message}`;
+      failedSites.add(group.site_id);
+      errorMsg = errorMsg ? `${errorMsg}; ${primary.canteen_id}: ${e.message}` : `${primary.canteen_id}: ${e.message}`;
     }
   }
 
@@ -436,6 +501,128 @@ async function runMenuScrape(env, targetSite = null) {
   let daysUpdated = 0;
   let dishesSeen = 0;
   const nowMs = Date.now();
+
+  // Modalità singola mensa: aggiorna SOLO i collegamenti menu_item_canteens di targetCanteenId
+  // senza cancellare i piatti delle altre mense del sito.
+  if (targetCanteenId) {
+    if (errorMsg || aggregated.size === 0) {
+      const finishedMs = Date.now();
+      const status = errorMsg ? "error" : "success";
+      await db
+        .prepare(
+          "INSERT INTO scrape_runs (job_type, site_id, started_at_ms, finished_at_ms, duration_ms, days_checked, days_updated, dishes_seen, status, error_message) " +
+            "VALUES ('menu', ?, ?, ?, ?, ?, 0, ?, ?, ?)"
+        )
+        .bind(targetSite || targetCanteenId, startedMs, finishedMs, finishedMs - startedMs, daysChecked, dishesSeen, status, errorMsg)
+        .run();
+      return { ok: status !== "error", status, canteen_id: targetCanteenId, days_checked: daysChecked, days_updated: 0, dishes_seen: dishesSeen, error: errorMsg };
+    }
+
+    // Assicura che tutti i piatti siano in `dishes`
+    for (const coursesObj of aggregated.values()) {
+      for (const dMap of Object.values(coursesObj)) {
+        for (const d of dMap.values()) {
+          if (!dishIdByNorm.has(d.name_norm)) {
+            const rec = await db
+              .prepare("SELECT recipe_code FROM recipes WHERE recipe_kind = 'dish' AND name_norm = ? LIMIT 1")
+              .bind(d.name_norm)
+              .first();
+            const ins = await db
+              .prepare(
+                "INSERT INTO dishes (dsu_piatto_id, name_it, name_norm, recipe_code, updated_at_ms) VALUES (?, ?, ?, ?, ?) " +
+                  "ON CONFLICT(name_norm) DO UPDATE SET dsu_piatto_id = COALESCE(dishes.dsu_piatto_id, excluded.dsu_piatto_id), " +
+                  "recipe_code = COALESCE(dishes.recipe_code, excluded.recipe_code), updated_at_ms = excluded.updated_at_ms " +
+                  "RETURNING dish_id"
+              )
+              .bind(d.dsu_piatto_id, d.name_it, d.name_norm, rec ? rec.recipe_code : null, nowMs)
+              .first();
+            if (ins && ins.dish_id) dishIdByNorm.set(d.name_norm, ins.dish_id);
+          }
+        }
+      }
+    }
+
+    // Rimuove solo le associazioni future della singola mensa
+    await db
+      .prepare(
+        "DELETE FROM menu_item_canteens WHERE canteen_id = ? AND menu_item_id IN (" +
+          "SELECT mi.menu_item_id FROM menu_items mi JOIN menu_days md ON md.menu_day_id = mi.menu_day_id WHERE md.date_iso >= ?" +
+          ")"
+      )
+      .bind(targetCanteenId, todayIso)
+      .run();
+
+    for (const [dayKey, coursesObj] of aggregated.entries()) {
+      daysChecked++;
+      const [siteId, dateIso, mealType] = dayKey.split("|");
+      const dayRow = await db
+        .prepare(
+          "INSERT INTO menu_days (site_id, date_iso, meal_type, content_hash, updated_at_ms) VALUES (?, ?, ?, ?, ?) " +
+            "ON CONFLICT(site_id, date_iso, meal_type) DO UPDATE SET updated_at_ms = excluded.updated_at_ms " +
+            "RETURNING menu_day_id"
+        )
+        .bind(siteId, dateIso, mealType, `single:${targetCanteenId}:${nowMs}`, nowMs)
+        .first();
+      const menuDayId = dayRow.menu_day_id;
+
+      for (const [cat, dMap] of Object.entries(coursesObj)) {
+        const cOrder = COURSE_ORDER[cat] || 99;
+        for (const d of dMap.values()) {
+          dishesSeen++;
+          const dishId = dishIdByNorm.get(d.name_norm);
+          if (!dishId) continue;
+          let miRow = await db
+            .prepare("SELECT menu_item_id FROM menu_items WHERE menu_day_id = ? AND course_key = ? AND dish_id = ? LIMIT 1")
+            .bind(menuDayId, cat, dishId)
+            .first();
+          if (!miRow) {
+            miRow = await db
+              .prepare("INSERT INTO menu_items (menu_day_id, course_key, course_order, dish_id, dsu_link_path) VALUES (?, ?, ?, ?, ?) RETURNING menu_item_id")
+              .bind(menuDayId, cat, cOrder, dishId, d.path)
+              .first();
+          }
+          if (miRow && miRow.menu_item_id) {
+            await db
+              .prepare("INSERT OR IGNORE INTO menu_item_canteens (menu_item_id, canteen_id) VALUES (?, ?)")
+              .bind(miRow.menu_item_id, targetCanteenId)
+              .run();
+          }
+        }
+      }
+      daysUpdated++;
+    }
+
+    // Pulizia voci orfane (nessuna mensa rimasta collegata)
+    await db
+      .prepare(
+        "DELETE FROM menu_items WHERE menu_day_id IN (SELECT menu_day_id FROM menu_days WHERE date_iso >= ?) " +
+          "AND NOT EXISTS (SELECT 1 FROM menu_item_canteens mic WHERE mic.menu_item_id = menu_items.menu_item_id)"
+      )
+      .bind(todayIso)
+      .run();
+    await db
+      .prepare(
+        "DELETE FROM menu_days WHERE date_iso >= ? " +
+          "AND NOT EXISTS (SELECT 1 FROM menu_items mi WHERE mi.menu_day_id = menu_days.menu_day_id)"
+      )
+      .bind(todayIso)
+      .run();
+
+    await db
+      .prepare("INSERT OR REPLACE INTO dataset_meta (key, value, updated_at_ms) VALUES ('bootstrap_version', ?, ?)")
+      .bind(String(nowMs), nowMs)
+      .run();
+
+    const finishedMs = Date.now();
+    await db
+      .prepare(
+        "INSERT INTO scrape_runs (job_type, site_id, started_at_ms, finished_at_ms, duration_ms, days_checked, days_updated, dishes_seen, status, error_message) " +
+          "VALUES ('menu', ?, ?, ?, ?, ?, ?, ?, 'success', NULL)"
+      )
+      .bind(`${targetSite || "unipi"}:${targetCanteenId}`, startedMs, finishedMs, finishedMs - startedMs, daysChecked, daysUpdated, dishesSeen)
+      .run();
+    return { ok: true, status: "success", canteen_id: targetCanteenId, days_checked: daysChecked, days_updated: daysUpdated, dishes_seen: dishesSeen, error: null };
+  }
 
   for (const [dayKey, coursesObj] of aggregated.entries()) {
     daysChecked++;
@@ -504,6 +691,18 @@ async function runMenuScrape(env, targetSite = null) {
       }
     }
     daysUpdated++;
+  }
+
+  // Rimuove eventuali menu_days futuri obsoleti solo per i siti scrappati interamente senza errori
+  for (const prev of existingDays || []) {
+    if (targetSite && prev.site_id !== targetSite) continue;
+    if (failedSites.has(prev.site_id) || !sitesWithData.has(prev.site_id)) continue;
+    const prevKey = `${prev.site_id}|${prev.date_iso}|${prev.meal_type}`;
+    if (!aggregated.has(prevKey)) {
+      await db.prepare("DELETE FROM menu_items WHERE menu_day_id = ?").bind(prev.menu_day_id).run();
+      await db.prepare("DELETE FROM menu_days WHERE menu_day_id = ?").bind(prev.menu_day_id).run();
+      daysUpdated++;
+    }
   }
 
   if (daysUpdated > 0) {
@@ -1194,7 +1393,8 @@ export default {
       if (path === "/api/admin/scrape" && request.method === "POST") {
         if (!isAuthorized(request, env)) return jsonResponse({ ok: false, error: "unauthorized" }, 401);
         const site = url.searchParams.get("site") || null;
-        const result = await runMenuScrape(env, site);
+        const canteen = url.searchParams.get("canteen") || null;
+        const result = await runMenuScrape(env, site, canteen);
         return jsonResponse(result, result.ok ? 200 : 500);
       }
 
@@ -1213,16 +1413,20 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
-    const { hour, dateIso } = getRomeNowParts(new Date());
-    if (hour === 0) {
-      ctx.waitUntil(runMenuScrape(env, null));
-    } else if (hour === 1) {
+    const { hour, minute, dateIso } = getRomeNowParts(new Date());
+    if (hour === 0 && minute < 3) {
+      ctx.waitUntil(runMenuScrape(env, "unipi", "martiri"));
+    } else if (hour === 0 && minute >= 4 && minute < 8) {
+      ctx.waitUntil(runMenuScrape(env, "unipi", "betti"));
+    } else if (hour === 0 && minute >= 8 && minute < 15) {
+      ctx.waitUntil(runMenuScrape(env, "unipi", "cammeo"));
+    } else if (hour === 1 && minute < 15) {
       ctx.waitUntil(
         triggerGithubWorkflow(env, "generate_images.yml", { date: dateIso }).catch((e) =>
           console.error("Trigger generate_images fallito:", e)
         )
       );
-    } else if (hour === 9) {
+    } else if (hour === 9 && minute < 15) {
       ctx.waitUntil(
         publishInstagramFromPostsBranch(env, null).catch((e) =>
           console.error("Publish IG fallito:", e)
