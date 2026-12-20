@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import re
@@ -83,6 +84,17 @@ WELCOME_STICKER_ID = os.environ.get(
     "WELCOME_STICKER_ID",
     "CAACAgQAAxkBAAIpKGqiv6MPsEBXcmawt0aBHsU3PrmSAAJwHwACOxwRUYGOMtqXij1vPQQ",
 ).strip()
+
+# --- Contributi foto vassoio (/contribuisci -> canale Telegram privato) ---
+CONTRIBUTE_CHANNEL_ID = os.environ.get("CONTRIBUTE_CHANNEL_ID", "").strip()
+CONTRIBUTE_GUIDE_IMAGE_PATH = os.environ.get(
+    "CONTRIBUTE_GUIDE_IMAGE_PATH",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "img", "tray.jpg"),
+).strip()
+CONTRIBUTE_GUIDE_IMAGE_URL = os.environ.get("CONTRIBUTE_GUIDE_IMAGE_URL", "").strip()
+CONTRIBUTE_GUIDE_FILE_ID = os.environ.get("CONTRIBUTE_GUIDE_FILE_ID", "").strip()
+CONTRIBUTE_PENDING_TTL_SECONDS = int(os.environ.get("CONTRIBUTE_PENDING_TTL_SECONDS", "600"))
+CONTRIBUTE_RATE_LIMIT_SECONDS = int(os.environ.get("CONTRIBUTE_RATE_LIMIT_SECONDS", "5"))
 
 # --- Render / Keep-Alive & Healthcheck ---
 BOT_RENDER_URL = os.environ.get("BOT_RENDER_URL", "").strip()
@@ -1102,19 +1114,22 @@ async def send_rich_message_or_fallback(
     is_group: bool = False,
     allow_public_group: bool = False,
     message_thread_id: Optional[int] = None,
+    reply_to_message_id: Optional[int] = None,
 ) -> None:
-    """Invia un Rich Message (supportando topic forum e messaggi effimeri) con fallback sicuro."""
+    """Invia un Rich Message (supportando topic forum, reply e messaggi effimeri) con fallback sicuro."""
     if is_group and not user_id and not allow_public_group:
         logger.warning("Tentativo di invio non effimero in gruppo bloccato (user_id mancante).")
         return
 
     has_rich_buttons = any(b.get("type") == "buttons" for b in blocks)
     tid = int(message_thread_id) if (message_thread_id and int(message_thread_id) > 1) else None
+    reply_id = int(reply_to_message_id) if reply_to_message_id else None
 
     def _build_rich_payload(
         b_list: list,
         include_reply_markup: bool = True,
         thread_id: Optional[int] = tid,
+        use_reply: bool = True,
     ) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
             "chat_id": chat_id,
@@ -1122,6 +1137,8 @@ async def send_rich_message_or_fallback(
         }
         if thread_id:
             payload["message_thread_id"] = thread_id
+        if use_reply and reply_id:
+            payload["reply_parameters"] = {"message_id": reply_id}
         has_btns = any(b.get("type") == "buttons" for b in b_list)
         if include_reply_markup and not has_btns and fallback_markup:
             payload["reply_markup"] = (
@@ -1181,6 +1198,8 @@ async def send_rich_message_or_fallback(
     send_kwargs: Dict[str, Any] = {}
     if tid:
         send_kwargs["message_thread_id"] = tid
+    if reply_id:
+        send_kwargs["reply_to_message_id"] = reply_id
     if user_id:
         send_kwargs["api_kwargs"] = {
             "ephemeral_message_parameters": {"receiver_user_id": user_id}
@@ -1443,6 +1462,7 @@ def build_welcome_rich_message(
     cmd_items = [
         t("welcome.cmd_start", lang_norm),
         t("welcome.cmd_menu", lang_norm),
+        t("welcome.cmd_contribuisci", lang_norm),
         t("welcome.cmd_settings", lang_norm),
         t("welcome.cmd_links", lang_norm),
     ]
@@ -2277,6 +2297,358 @@ def build_settings_rich_message(
     return blocks, "\n".join(fb_lines), _rich_rows_to_inline_markup(btn_rows)
 
 
+# --- Contributi foto vassoio (/contribuisci) ---
+_CONTRIBUTE_PENDING_USERS: Dict[int, float] = {}
+_CONTRIBUTE_LAST_UPLOAD_TS: Dict[int, float] = {}
+_CONTRIBUTE_CACHED_FILE_ID: Optional[str] = None
+
+
+def _resolve_contribute_channel_chat_id() -> Optional[Any]:
+    """Risolve CONTRIBUTE_CHANNEL_ID in int (-100...) o username (@canale), oppure None."""
+    raw = (CONTRIBUTE_CHANNEL_ID or "").strip()
+    if not raw:
+        return None
+    if re.fullmatch(r"-?\d+", raw):
+        return int(raw)
+    return raw
+
+
+def _get_contribute_guide_media_ref() -> Optional[str]:
+    """Restituisce file_id in cache, file_id da env o URL HTTPS per assets/img/tray.jpg."""
+    if _CONTRIBUTE_CACHED_FILE_ID:
+        return _CONTRIBUTE_CACHED_FILE_ID
+    if CONTRIBUTE_GUIDE_FILE_ID:
+        return CONTRIBUTE_GUIDE_FILE_ID
+    if CONTRIBUTE_GUIDE_IMAGE_URL:
+        return CONTRIBUTE_GUIDE_IMAGE_URL
+    return None
+
+
+def _extract_file_id_from_rich_result(obj: Any) -> Optional[str]:
+    """Estrae il file_id della foto più grande dalla risposta JSON di sendRichMessage."""
+    if isinstance(obj, dict):
+        photo_val = obj.get("photo")
+        if isinstance(photo_val, list) and photo_val:
+            last = photo_val[-1]
+            if isinstance(last, dict) and last.get("file_id"):
+                return str(last["file_id"])
+        for val in obj.values():
+            found = _extract_file_id_from_rich_result(val)
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for item in obj:
+            found = _extract_file_id_from_rich_result(item)
+            if found:
+                return found
+    return None
+
+
+def _arm_contribute_pending(user_id: int, now_ts: Optional[float] = None) -> None:
+    """Segna l'utente come in attesa di inviare la foto del vassoio."""
+    ts = float(now_ts if now_ts is not None else time.time())
+    _prune_cache(_CONTRIBUTE_PENDING_USERS, USER_CACHE_MAX_SIZE)
+    _CONTRIBUTE_PENDING_USERS[int(user_id)] = ts
+
+
+def _is_contribute_pending(user_id: int, now_ts: Optional[float] = None) -> bool:
+    """Verifica se l'utente è in attesa di inviare una foto (con TTL)."""
+    uid = int(user_id)
+    ts = _CONTRIBUTE_PENDING_USERS.get(uid)
+    if ts is None:
+        return False
+    now_val = float(now_ts if now_ts is not None else time.time())
+    if (now_val - ts) > CONTRIBUTE_PENDING_TTL_SECONDS:
+        _CONTRIBUTE_PENDING_USERS.pop(uid, None)
+        return False
+    return True
+
+
+def build_contribute_rich_message(
+    lang: str = DEFAULT_LANG,
+    media_ref: Optional[str] = None,
+) -> Tuple[list, str, InlineKeyboardMarkup]:
+    """Costruisce la guida Rich semplice per /contribuisci con illustrazione e bottone SCATTA LA FOTO."""
+    lang_norm = resolve_lang(lang)
+    tips = [
+        t("contribute.tip_angle", lang_norm),
+        t("contribute.tip_tray", lang_norm),
+        t("contribute.tip_privacy", lang_norm),
+    ]
+    btn_rows = [[{"text": t("contribute.btn_snap", lang_norm), "callback_data": "contrib|start"}]]
+
+    blocks: list = [{"type": "heading", "size": 1, "text": t("contribute.title", lang_norm)}]
+    if media_ref:
+        blocks.append({
+            "type": "photo",
+            "photo": {"type": "photo", "media": media_ref},
+        })
+    blocks.append({"type": "paragraph", "text": t("contribute.intro", lang_norm)})
+    blocks.append(_rich_list_block(tips))
+    blocks.extend(_make_rich_button_blocks(btn_rows))
+
+    fb_lines = [
+        f"*{t('contribute.title', lang_norm)}*",
+        "",
+        t("contribute.intro", lang_norm),
+        *[f"• {tip}" for tip in tips],
+    ]
+    return blocks, "\n".join(fb_lines), _rich_rows_to_inline_markup(btn_rows)
+
+
+def build_contribute_prompt_rich_message(
+    lang: str = DEFAULT_LANG,
+) -> Tuple[list, str, InlineKeyboardMarkup]:
+    """Costruisce il promemoria immediato dopo il tap su SCATTA LA FOTO."""
+    lang_norm = resolve_lang(lang)
+    btn_rows = [[{"text": t("contribute.btn_cancel", lang_norm), "callback_data": "contrib|cancel"}]]
+    blocks: list = [
+        {"type": "heading", "size": 1, "text": t("contribute.prompt_title", lang_norm)},
+        {"type": "paragraph", "text": t("contribute.prompt_body", lang_norm)},
+        *_make_rich_button_blocks(btn_rows),
+    ]
+    fb_text = f"*{t('contribute.prompt_title', lang_norm)}*\n\n{t('contribute.prompt_body', lang_norm)}"
+    return blocks, fb_text, _rich_rows_to_inline_markup(btn_rows)
+
+
+def build_contribute_saved_rich_message(
+    lang: str = DEFAULT_LANG,
+) -> Tuple[list, str, InlineKeyboardMarkup]:
+    """Costruisce il messaggio Rich di conferma dopo il salvataggio della foto nel canale."""
+    lang_norm = resolve_lang(lang)
+    btn_rows = [[
+        {"text": t("contribute.btn_another", lang_norm), "callback_data": "contrib|start"},
+        {"text": t("contribute.btn_menu", lang_norm), "callback_data": "sel_canteen|reset"},
+    ]]
+    blocks: list = [
+        {"type": "heading", "size": 1, "text": t("contribute.saved_title", lang_norm)},
+        {"type": "paragraph", "text": t("contribute.saved_body", lang_norm)},
+        *_make_rich_button_blocks(btn_rows),
+    ]
+    fb_text = f"*{t('contribute.saved_title', lang_norm)}*\n\n{t('contribute.saved_body', lang_norm)}"
+    return blocks, fb_text, _rich_rows_to_inline_markup(btn_rows)
+
+
+def build_contribute_archive_rich_message(
+    user,
+    now_dt: datetime,
+    meal_label: str,
+    user_caption: str = "",
+    file_kind: str = "photo",
+) -> Tuple[list, str, None]:
+    """Costruisce il messaggio Rich di dettaglio per il gruppo/canale archivio con menù di oggi compresso."""
+    lang_norm = DEFAULT_LANG
+    date_str = now_dt.strftime("%Y-%m-%d")
+    date_it = now_dt.strftime("%d/%m/%Y")
+    time_it = now_dt.strftime("%H:%M")
+
+    full_name_parts = [
+        str(getattr(user, "first_name", "") or "").strip(),
+        str(getattr(user, "last_name", "") or "").strip(),
+    ]
+    full_name = " ".join(p for p in full_name_parts if p).strip()
+    username = str(getattr(user, "username", "") or "").strip().lstrip("@")
+    user_id = getattr(user, "id", None)
+
+    sender_bits: List[str] = []
+    if full_name:
+        sender_bits.append(full_name)
+    if username:
+        sender_bits.append(f"@{username}")
+    sender_display = " ".join(sender_bits) if sender_bits else f"ID {user_id}"
+    if user_id is not None and sender_bits:
+        sender_display = f"{sender_display} (ID {user_id})"
+
+    kind_label = "Documento (originale)" if file_kind == "document" else "Foto"
+    table_rows = [
+        [
+            {"text": "VOCE", "is_header": True, "align": "left"},
+            {"text": "DETTAGLIO", "is_header": True, "align": "left"},
+        ],
+        [
+            {"text": "MITTENTE", "align": "left"},
+            {"text": sender_display, "align": "left"},
+        ],
+        [
+            {"text": "DATA E ORA", "align": "left"},
+            {"text": f"{date_it} {time_it}", "align": "left"},
+        ],
+        [
+            {"text": "PASTO", "align": "left"},
+            {"text": meal_label, "align": "left"},
+        ],
+        [
+            {"text": "TIPO", "align": "left"},
+            {"text": kind_label, "align": "left"},
+        ],
+    ]
+    clean_note = (user_caption or "").strip()
+    if clean_note:
+        table_rows.append([
+            {"text": "NOTA", "align": "left"},
+            {"text": clean_note, "align": "left"},
+        ])
+
+    day_menu = MENU.get(date_str)
+    meal_menu = day_menu.get(meal_label) if isinstance(day_menu, dict) else None
+    menu_blocks: list = []
+    fb_menu_lines: List[str] = []
+
+    if not isinstance(day_menu, dict) or not isinstance(meal_menu, dict) or not meal_menu:
+        no_data = t("menu.no_data_date", lang_norm)
+        menu_blocks.append({"type": "paragraph", "text": no_data})
+        fb_menu_lines.append(no_data)
+    else:
+        active_canteens = _get_active_canteens(meal_menu)
+        cat_order = ["Salati", "Primi Piatti", "Secondi Piatti", "Contorni", "Insalatone"]
+        all_cats = cat_order + [c for c in meal_menu.keys() if c not in cat_order]
+        has_any_dish = False
+        for cat in all_cats:
+            dishes = meal_menu.get(cat)
+            if not isinstance(dishes, list) or not dishes:
+                continue
+            items: List[str] = []
+            for d in dishes:
+                if isinstance(d, dict):
+                    d_name = str(d.get("name") or "").strip().capitalize()
+                    if not d_name:
+                        continue
+                    avail = d.get("available_at", [])
+                    if avail and set(avail) != active_canteens and len(active_canteens) > 1:
+                        short = ", ".join(c.replace("Mensa ", "") for c in avail)
+                        d_name = f"{d_name} ({t('common.only_in', lang_norm, canteens=short)})"
+                    items.append(d_name)
+                else:
+                    raw_name = str(d).strip().capitalize()
+                    if raw_name:
+                        items.append(raw_name)
+            if not items:
+                continue
+            has_any_dish = True
+            course_title = localize_course_name(cat, lang_norm).upper()
+            menu_blocks.append({"type": "heading", "size": 2, "text": course_title})
+            menu_blocks.append(_rich_list_block(items))
+            fb_menu_lines.append(f"*{course_title}*")
+            fb_menu_lines.extend(f"• {it}" for it in items)
+        if not has_any_dish:
+            no_data = t("menu.no_data_meal", lang_norm, meal=meal_label)
+            menu_blocks.append({"type": "paragraph", "text": no_data})
+            fb_menu_lines.append(no_data)
+
+    menu_summary = f"Menù di oggi ({date_it} - {meal_label})"
+    blocks: list = [
+        {"type": "heading", "size": 1, "text": "NUOVO CONTRIBUTO VASSOIO"},
+        {"type": "table", "cells": table_rows},
+        {
+            "type": "details",
+            "summary": menu_summary,
+            "blocks": menu_blocks,
+        },
+    ]
+
+    fb_lines = [
+        "*NUOVO CONTRIBUTO VASSOIO*",
+        f"*Mittente:* {_escape_md(sender_display)}",
+        f"*Data e ora:* {date_it} {time_it}",
+        f"*Pasto:* {meal_label}",
+        f"*Tipo:* {kind_label}",
+    ]
+    if clean_note:
+        fb_lines.append(f"*Nota:* {_escape_md(clean_note)}")
+    fb_lines.extend(["", f"*{menu_summary}*", *fb_menu_lines])
+    return blocks, "\n".join(fb_lines), None
+
+
+async def send_contribute_guide_message(
+    bot,
+    chat_id: int,
+    lang: str = DEFAULT_LANG,
+) -> None:
+    """Invia /contribuisci come Rich Message con foto (attach/cache file_id) e fallback sicuro a send_photo."""
+    global _CONTRIBUTE_CACHED_FILE_ID
+
+    media_ref = _get_contribute_guide_media_ref()
+    has_local_file = bool(CONTRIBUTE_GUIDE_IMAGE_PATH and os.path.isfile(CONTRIBUTE_GUIDE_IMAGE_PATH))
+
+    if media_ref:
+        blocks, fb_text, fb_markup = build_contribute_rich_message(lang=lang, media_ref=media_ref)
+        try:
+            await bot._post(
+                "sendRichMessage",
+                data={"chat_id": chat_id, "rich_message": {"blocks": blocks}},
+            )
+            return
+        except Exception as e:
+            logger.warning(f"sendRichMessage /contribuisci (media_ref) fallito ({type(e).__name__}: {e}).")
+    elif has_local_file and TELEGRAM_TOKEN:
+        blocks, fb_text, fb_markup = build_contribute_rich_message(lang=lang, media_ref="attach://tray_guide")
+        try:
+            with open(CONTRIBUTE_GUIDE_IMAGE_PATH, "rb") as img_f:
+                img_bytes = img_f.read()
+            client = get_http_client()
+            resp = await client.post(
+                f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendRichMessage",
+                data={
+                    "chat_id": str(chat_id),
+                    "rich_message": json.dumps({"blocks": blocks}),
+                },
+                files={"tray_guide": ("tray.jpg", img_bytes, "image/jpeg")},
+                timeout=15.0,
+            )
+            payload = resp.json() if resp.content else {}
+            if resp.status_code == 200 and payload.get("ok"):
+                extracted = _extract_file_id_from_rich_result(payload.get("result"))
+                if extracted:
+                    _CONTRIBUTE_CACHED_FILE_ID = extracted
+                return
+            logger.warning(
+                f"sendRichMessage /contribuisci (attach) fallito: HTTP {resp.status_code} "
+                f"({payload.get('description') or 'unknown error'})"
+            )
+        except Exception as e:
+            logger.warning(f"sendRichMessage /contribuisci (attach) errore ({type(e).__name__}).")
+    else:
+        blocks, fb_text, fb_markup = build_contribute_rich_message(lang=lang, media_ref=None)
+
+    if media_ref:
+        try:
+            await bot.send_photo(
+                chat_id=chat_id,
+                photo=media_ref,
+                caption=fb_text,
+                parse_mode=ParseMode.MARKDOWN,
+                reply_markup=fb_markup,
+            )
+            return
+        except Exception as e:
+            logger.warning(f"Fallback send_photo /contribuisci (media_ref) fallito ({type(e).__name__}: {e}).")
+    if has_local_file:
+        try:
+            with open(CONTRIBUTE_GUIDE_IMAGE_PATH, "rb") as img_f:
+                sent = await bot.send_photo(
+                    chat_id=chat_id,
+                    photo=img_f,
+                    caption=fb_text,
+                    parse_mode=ParseMode.MARKDOWN,
+                    reply_markup=fb_markup,
+                )
+            if getattr(sent, "photo", None):
+                _CONTRIBUTE_CACHED_FILE_ID = sent.photo[-1].file_id
+            return
+        except Exception as e:
+            logger.warning(f"Fallback send_photo /contribuisci (local) fallito ({type(e).__name__}: {e}).")
+
+    text_blocks, text_fb, text_markup = build_contribute_rich_message(lang=lang, media_ref=None)
+    await send_rich_message_or_fallback(
+        bot=bot,
+        chat_id=chat_id,
+        blocks=text_blocks,
+        fallback_text=text_fb,
+        fallback_markup=text_markup,
+        is_group=False,
+    )
+
+
 # ==============================================================================
 # 6. HANDLERS TELEGRAM
 # ==============================================================================
@@ -2302,6 +2674,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         if context.args and context.args[0].strip().lower() == "settings":
             await settings_command(update, context)
+            return
+        if context.args and context.args[0].strip().lower() == "contribuisci":
+            await contribuisci_command(update, context)
             return
         if update.message and WELCOME_STICKER_ID:
             try:
@@ -2552,8 +2927,120 @@ async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     )
 
 
+async def contribuisci_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Gestisce /contribuisci: guida Rich con illustrazione e bottone SCATTA LA FOTO (nei gruppi rimanda in privato)."""
+    chat = update.effective_chat
+    user = update.effective_user
+    if not chat or not user:
+        return
+
+    if chat.type in ("group", "supergroup"):
+        lang = DEFAULT_LANG
+        thread_id = _get_topic_thread_id(update.effective_message, chat)
+        btn_rows = [[{"text": t("btn.open_private", lang), "url": f"https://t.me/{BOT_USERNAME}?start=contribuisci"}]]
+        blocks = [
+            {"type": "heading", "size": 1, "text": t("contribute.title", lang)},
+            {"type": "paragraph", "text": t("contribute.group_body", lang)},
+            *_make_rich_button_blocks(btn_rows),
+        ]
+        fb_text = f"*{t('contribute.title', lang)}*\n\n{t('contribute.group_body', lang)}"
+        await send_rich_message_or_fallback(
+            bot=context.bot,
+            chat_id=chat.id,
+            blocks=blocks,
+            fallback_text=fb_text,
+            fallback_markup=_rich_rows_to_inline_markup(btn_rows),
+            user_id=user.id,
+            is_group=True,
+            message_thread_id=thread_id,
+        )
+        return
+
+    lang = await get_user_lang(user.id, user.language_code)
+    _arm_contribute_pending(user.id)
+    await send_contribute_guide_message(context.bot, chat.id, lang=lang)
+
+
+async def handle_contribute_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Riceve la foto (o file immagine) in privato e la salva nel canale Telegram configurato."""
+    msg = update.message
+    chat = update.effective_chat
+    user = update.effective_user
+    if not msg or not chat or not user or chat.type != "private":
+        return
+
+    lang = await get_user_lang(user.id, user.language_code)
+    now_ts = time.time()
+    if not _is_contribute_pending(user.id, now_ts=now_ts):
+        await msg.reply_text(t("contribute.need_start", lang))
+        return
+
+    last_ts = _CONTRIBUTE_LAST_UPLOAD_TS.get(user.id, 0.0)
+    if (now_ts - last_ts) < CONTRIBUTE_RATE_LIMIT_SECONDS:
+        await msg.reply_text(t("contribute.rate_limited", lang))
+        return
+
+    channel_id = _resolve_contribute_channel_chat_id()
+    if channel_id is None:
+        logger.warning("CONTRIBUTE_CHANNEL_ID non configurato: impossibile salvare la foto ricevuta.")
+        await msg.reply_text(t("contribute.not_configured", lang))
+        return
+
+    await ensure_data_fresh()
+    now_dt = now_rome()
+    meal_label = current_meal_type(now_dt)
+    user_caption = (msg.caption or "").strip()
+
+    if msg.document and msg.document.file_id:
+        file_kind = "document"
+        sent_media = await context.bot.send_document(
+            chat_id=channel_id,
+            document=msg.document.file_id,
+        )
+    elif msg.photo:
+        file_kind = "photo"
+        sent_media = await context.bot.send_photo(
+            chat_id=channel_id,
+            photo=msg.photo[-1].file_id,
+        )
+    else:
+        return
+
+    detail_blocks, detail_fb, _ = build_contribute_archive_rich_message(
+        user=user,
+        now_dt=now_dt,
+        meal_label=meal_label,
+        user_caption=user_caption,
+        file_kind=file_kind,
+    )
+    await send_rich_message_or_fallback(
+        bot=context.bot,
+        chat_id=channel_id,
+        blocks=detail_blocks,
+        fallback_text=detail_fb,
+        fallback_markup=None,
+        is_group=True,
+        allow_public_group=True,
+        reply_to_message_id=getattr(sent_media, "message_id", None),
+    )
+
+    _prune_cache(_CONTRIBUTE_LAST_UPLOAD_TS, USER_CACHE_MAX_SIZE)
+    _CONTRIBUTE_LAST_UPLOAD_TS[user.id] = now_ts
+    _CONTRIBUTE_PENDING_USERS.pop(user.id, None)
+
+    blocks, fb_text, fb_markup = build_contribute_saved_rich_message(lang=lang)
+    await send_rich_message_or_fallback(
+        bot=context.bot,
+        chat_id=chat.id,
+        blocks=blocks,
+        fallback_text=fb_text,
+        fallback_markup=fb_markup,
+        is_group=False,
+    )
+
+
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Gestisce i click sui bottoni inline (rm, sel_canteen, upd, upd_id, upd_t, upd_rm, set|lang)."""
+    """Gestisce i click sui bottoni inline (rm, sel_canteen, upd, upd_id, upd_t, upd_rm, set|lang, contrib)."""
     query = update.callback_query
     if not query or not query.data:
         return
@@ -2564,6 +3051,37 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     chat = query.message.chat if query.message else None
     is_group = bool(chat and chat.type in ("group", "supergroup"))
     lang = DEFAULT_LANG if is_group else await get_user_lang(user.id, user.language_code) if user else DEFAULT_LANG
+
+    if action == "contrib" and len(data) >= 2:
+        if is_group or not user or not chat:
+            await query.answer()
+            return
+        sub = data[1]
+        if sub == "start":
+            _arm_contribute_pending(user.id)
+            await query.answer()
+            blocks, fb_text, fb_markup = build_contribute_prompt_rich_message(lang=lang)
+            await send_rich_message_or_fallback(
+                bot=context.bot,
+                chat_id=chat.id,
+                blocks=blocks,
+                fallback_text=fb_text,
+                fallback_markup=fb_markup,
+                is_group=False,
+            )
+            return
+        if sub == "cancel":
+            _CONTRIBUTE_PENDING_USERS.pop(user.id, None)
+            await query.answer()
+            cancelled = t("contribute.cancelled", lang)
+            await safe_edit_message(
+                context.bot,
+                query,
+                text=cancelled,
+                rich_blocks=[{"type": "paragraph", "text": cancelled}],
+                reply_markup=None,
+            )
+            return
 
     if action == "set" and len(data) >= 3 and data[1] == "lang":
         new_lang = resolve_lang(data[2])
@@ -2989,6 +3507,7 @@ async def post_init(application: Application) -> None:
             priv_cmds = [
                 BotCommand("start", t("cmd.start", lang_code)),
                 BotCommand("menu", t("cmd.menu", lang_code)),
+                BotCommand("contribuisci", t("cmd.contribuisci", lang_code)),
                 BotCommand("settings", t("cmd.settings", lang_code)),
                 BotCommand("links", t("cmd.links", lang_code)),
             ]
@@ -3005,6 +3524,7 @@ async def post_init(application: Application) -> None:
                 grp_cmds_ephemeral = [
                     {"command": "start", "description": t("cmd.start", DEFAULT_LANG), "is_ephemeral": True},
                     {"command": "menu", "description": t("cmd.menu", DEFAULT_LANG), "is_ephemeral": True},
+                    {"command": "contribuisci", "description": t("cmd.contribuisci", DEFAULT_LANG), "is_ephemeral": True},
                     {"command": "links", "description": t("cmd.links", DEFAULT_LANG), "is_ephemeral": True},
                 ]
                 try:
@@ -3091,8 +3611,16 @@ def main() -> None:
 
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("menu", menu_command))
+    application.add_handler(CommandHandler("contribuisci", contribuisci_command))
     application.add_handler(CommandHandler("settings", settings_command))
     application.add_handler(CommandHandler("links", links_command))
+
+    application.add_handler(
+        MessageHandler(
+            filters.ChatType.PRIVATE & (filters.PHOTO | filters.Document.IMAGE),
+            handle_contribute_photo,
+        )
+    )
 
     # Registrato sempre (match dinamico su CANTEENS, caricati dal Worker in post_init)
     application.add_handler(

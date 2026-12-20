@@ -59,6 +59,7 @@
   "cmd.menu": "Menù di oggi",
   "cmd.settings": "Impostazioni e lingua",
   "cmd.links": "Link utili DSU e contatti",
+  "cmd.contribuisci": "Invia la foto del vassoio",
 
   "welcome.intro_private": "Usa i pulsanti qui sotto o /menu per consultare subito il menù delle mense DSU a Pisa.",
   "welcome.intro_group": "Usa i comandi del bot o la ricerca inline per consultare menù, orari e tariffe delle mense DSU a Pisa.",
@@ -67,6 +68,7 @@
   "welcome.cmd_menu": "/menu - Menù di oggi",
   "welcome.cmd_settings": "/settings - Impostazioni e lingua",
   "welcome.cmd_links": "/links - Link utili DSU e contatti",
+  "welcome.cmd_contribuisci": "/contribuisci - Invia la foto del vassoio",
   "welcome.group_commands_note": "I comandi nei gruppi sono visibili solo a te.",
   "welcome.inline_summary": "Funzioni inline",
   "welcome.inline_today": "Menù di oggi: @{bot_username}",
@@ -182,6 +184,25 @@
   "closures_notice.status_lunch_only": "Solo pranzo",
   "closures_notice.status_dinner_only": "Solo cena",
   "closures_notice.footer": "Controlla sempre orari e aggiornamenti direttamente nel bot con /menu o sui canali DSU Toscana.",
+
+  "contribute.title": "CONTRIBUISCI",
+  "contribute.intro": "Aiutaci a raccogliere foto dei vassoi della mensa.",
+  "contribute.tip_angle": "Scatta dritto dall'alto, con buona luce",
+  "contribute.tip_tray": "Inquadra tutto il vassoio e i piatti",
+  "contribute.tip_privacy": "Evita volti o badge DSU",
+  "contribute.btn_snap": "SCATTA LA FOTO",
+  "contribute.btn_another": "INVIA UN'ALTRA FOTO",
+  "contribute.btn_cancel": "ANNULLA",
+  "contribute.btn_menu": "MENU",
+  "contribute.prompt_title": "SCATTA E INVIA",
+  "contribute.prompt_body": "Tocca l'icona graffetta in basso, scegli Fotocamera (o File per la qualità originale) e invia la foto del vassoio.\nPuoi aggiungere nella didascalia il nome della mensa.",
+  "contribute.cancelled": "Invio annullato.",
+  "contribute.saved_title": "GRAZIE!",
+  "contribute.saved_body": "Foto ricevuta e salvata nel nostro archivio.",
+  "contribute.rate_limited": "Attendi qualche secondo prima di inviare un'altra foto.",
+  "contribute.not_configured": "L'invio delle foto non è al momento disponibile.",
+  "contribute.need_start": "Per inviare la foto del vassoio usa prima /contribuisci.",
+  "contribute.group_body": "Per inviare la foto del vassoio apri il bot in chat privata.",
 
   "errors.generic": "Si è verificato un errore temporaneo. Riprova tra poco."
 }

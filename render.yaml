@@ -12,6 +12,8 @@ services:
         sync: false
       - key: BOT_SECRET
         sync: false
+      - key: CONTRIBUTE_CHANNEL_ID
+        sync: false
       - key: CLOUDFLARE_WORKER_URL
         value: https://mense-unipi-worker.unipi-lamappa.workers.dev
       - key: ENABLE_WORKER_API

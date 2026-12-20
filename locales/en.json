@@ -59,6 +59,7 @@
   "cmd.menu": "Today's menu",
   "cmd.settings": "Settings and language",
   "cmd.links": "Useful DSU links and contacts",
+  "cmd.contribuisci": "Send a tray photo",
 
   "welcome.intro_private": "Use the buttons below or /menu to check today's menu at DSU canteens in Pisa.",
   "welcome.intro_group": "Use bot commands or inline search to check menus, opening hours, and rates for DSU canteens in Pisa.",
@@ -67,6 +68,7 @@
   "welcome.cmd_menu": "/menu - Today's menu",
   "welcome.cmd_settings": "/settings - Settings and language",
   "welcome.cmd_links": "/links - Useful DSU links and contacts",
+  "welcome.cmd_contribuisci": "/contribuisci - Send a tray photo",
   "welcome.group_commands_note": "Commands in groups are visible only to you.",
   "welcome.inline_summary": "Inline features",
   "welcome.inline_today": "Today's menu: @{bot_username}",
@@ -182,6 +184,25 @@
   "closures_notice.status_lunch_only": "Lunch only",
   "closures_notice.status_dinner_only": "Dinner only",
   "closures_notice.footer": "Always check hours and updates inside the bot with /menu or on DSU Toscana channels.",
+
+  "contribute.title": "CONTRIBUTE",
+  "contribute.intro": "Help us collect photos of canteen trays.",
+  "contribute.tip_angle": "Shoot straight from above, in good light",
+  "contribute.tip_tray": "Keep the whole tray and dishes visible",
+  "contribute.tip_privacy": "Avoid faces or DSU badges",
+  "contribute.btn_snap": "TAKE A PHOTO",
+  "contribute.btn_another": "SEND ANOTHER PHOTO",
+  "contribute.btn_cancel": "CANCEL",
+  "contribute.btn_menu": "MENU",
+  "contribute.prompt_title": "SNAP AND SEND",
+  "contribute.prompt_body": "Tap the paperclip icon below, choose Camera (or File for original quality) and send the tray photo.\nYou can add the canteen name in the caption.",
+  "contribute.cancelled": "Upload cancelled.",
+  "contribute.saved_title": "THANK YOU!",
+  "contribute.saved_body": "Photo received and saved to our archive.",
+  "contribute.rate_limited": "Please wait a few seconds before sending another photo.",
+  "contribute.not_configured": "Photo uploads are currently unavailable.",
+  "contribute.need_start": "To send a tray photo, use /contribuisci first.",
+  "contribute.group_body": "To send a tray photo, open the bot in private chat.",
 
   "errors.generic": "A temporary error occurred. Please try again shortly."
 }
