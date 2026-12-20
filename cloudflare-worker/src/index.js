@@ -5,7 +5,7 @@
  * - Cron unico orario ("0 * * * *") con dispatch su ora reale Europe/Rome (zero dst_update.yml):
  *     00:xx IT -> scraping server-side menu DSU (con SHA-256 content_hash -> 0 write se invariato)
  *     01:xx IT -> trigger workflow_dispatch generate_images.yml (branch orfano 'posts')
- *     09:xx IT -> pubblicazione Instagram via Meta Graph API (URL raw branch 'posts', lock su D1)
+ *     09:xx-21:xx IT -> pubblicazione Instagram via Meta Graph API (catch-up automatico con lock su D1)
  * - API REST D1:
  *     GET  /api/bootstrap?site=unipi         (ETag / 304 Not Modified, contratto bot.py)
  *     GET  /api/menu?site=unipi&date=...     (menu singolo giorno o range)
@@ -1110,53 +1110,66 @@ async function publishInstagramFromPostsBranch(env, forceDateIso = null) {
 
   const graphBase = "https://graph.facebook.com/v22.0";
   const caption = `Menù Mensa ${canteenId.charAt(0).toUpperCase() + canteenId.slice(1)} | ${dateIso}\n#doveunipi #cibounipibot #mensa #dsu`;
-  let containerId;
+  try {
+    let containerId;
 
-  if (validUrls.length === 1) {
-    const r = await fetch(`${graphBase}/${env.IG_USER_ID}/media`, {
-      method: "POST",
-      body: new URLSearchParams({ image_url: validUrls[0], caption, access_token: env.IG_ACCESS_TOKEN }),
-    }).then((x) => x.json());
-    if (!r.id) throw new Error(`IG container error: ${JSON.stringify(r)}`);
-    containerId = r.id;
-  } else {
-    const children = [];
-    for (const u of validUrls) {
+    if (validUrls.length === 1) {
       const r = await fetch(`${graphBase}/${env.IG_USER_ID}/media`, {
         method: "POST",
-        body: new URLSearchParams({ image_url: u, is_carousel_item: "true", access_token: env.IG_ACCESS_TOKEN }),
+        body: new URLSearchParams({ image_url: validUrls[0], caption, access_token: env.IG_ACCESS_TOKEN }),
       }).then((x) => x.json());
-      if (!r.id) throw new Error(`IG carousel item error: ${JSON.stringify(r)}`);
-      children.push(r.id);
+      if (!r.id) throw new Error(`IG container error: ${JSON.stringify(r)}`);
+      containerId = r.id;
+    } else {
+      const children = [];
+      for (const u of validUrls) {
+        const r = await fetch(`${graphBase}/${env.IG_USER_ID}/media`, {
+          method: "POST",
+          body: new URLSearchParams({ image_url: u, is_carousel_item: "true", access_token: env.IG_ACCESS_TOKEN }),
+        }).then((x) => x.json());
+        if (!r.id) throw new Error(`IG carousel item error: ${JSON.stringify(r)}`);
+        children.push(r.id);
+      }
+      const r = await fetch(`${graphBase}/${env.IG_USER_ID}/media`, {
+        method: "POST",
+        body: new URLSearchParams({
+          media_type: "CAROUSEL",
+          children: children.join(","),
+          caption,
+          access_token: env.IG_ACCESS_TOKEN,
+        }),
+      }).then((x) => x.json());
+      if (!r.id) throw new Error(`IG carousel error: ${JSON.stringify(r)}`);
+      containerId = r.id;
     }
-    const r = await fetch(`${graphBase}/${env.IG_USER_ID}/media`, {
+
+    const pub = await fetch(`${graphBase}/${env.IG_USER_ID}/media_publish`, {
       method: "POST",
-      body: new URLSearchParams({
-        media_type: "CAROUSEL",
-        children: children.join(","),
-        caption,
-        access_token: env.IG_ACCESS_TOKEN,
-      }),
+      body: new URLSearchParams({ creation_id: containerId, access_token: env.IG_ACCESS_TOKEN }),
     }).then((x) => x.json());
-    if (!r.id) throw new Error(`IG carousel error: ${JSON.stringify(r)}`);
-    containerId = r.id;
+    if (!pub.id) throw new Error(`IG publish error: ${JSON.stringify(pub)}`);
+
+    await db
+      .prepare(
+        "INSERT OR REPLACE INTO published_posts (date_iso, canteen_id, status, image_urls_json, ig_media_id, published_at_ms, error_message) " +
+          "VALUES (?, ?, 'published', ?, ?, ?, NULL)"
+      )
+      .bind(dateIso, canteenId, JSON.stringify(validUrls), String(pub.id), Date.now())
+      .run();
+
+    return { ok: true, ig_media_id: String(pub.id), urls: validUrls };
+  } catch (err) {
+    const errMsg = String(err?.message || err).slice(0, 500);
+    await db
+      .prepare(
+        "INSERT OR REPLACE INTO published_posts (date_iso, canteen_id, status, image_urls_json, ig_media_id, published_at_ms, error_message) " +
+          "VALUES (?, ?, 'failed', ?, NULL, ?, ?)"
+      )
+      .bind(dateIso, canteenId, JSON.stringify(validUrls), Date.now(), errMsg)
+      .run()
+      .catch(() => {});
+    throw err;
   }
-
-  const pub = await fetch(`${graphBase}/${env.IG_USER_ID}/media_publish`, {
-    method: "POST",
-    body: new URLSearchParams({ creation_id: containerId, access_token: env.IG_ACCESS_TOKEN }),
-  }).then((x) => x.json());
-  if (!pub.id) throw new Error(`IG publish error: ${JSON.stringify(pub)}`);
-
-  await db
-    .prepare(
-      "INSERT OR REPLACE INTO published_posts (date_iso, canteen_id, status, image_urls_json, ig_media_id, published_at_ms, error_message) " +
-        "VALUES (?, ?, 'published', ?, ?, ?, NULL)"
-    )
-    .bind(dateIso, canteenId, JSON.stringify(validUrls), String(pub.id), Date.now())
-    .run();
-
-  return { ok: true, ig_media_id: String(pub.id), urls: validUrls };
 }
 
 // ============================================================================
@@ -1440,13 +1453,13 @@ export default {
       ctx.waitUntil(runMenuScrape(env, "unipi", "betti"));
     } else if (hour === 0 && minute >= 8 && minute < 15) {
       ctx.waitUntil(runMenuScrape(env, "unipi", "cammeo"));
-    } else if (hour === 1 && minute < 15) {
+    } else if (hour === 1) {
       ctx.waitUntil(
         triggerGithubWorkflow(env, "generate_images.yml", { date: dateIso }).catch((e) =>
           console.error("Trigger generate_images fallito:", e)
         )
       );
-    } else if (hour === 9 && minute < 15) {
+    } else if (hour >= 9 && hour < 22) {
       ctx.waitUntil(
         publishInstagramFromPostsBranch(env, null).catch((e) =>
           console.error("Publish IG fallito:", e)

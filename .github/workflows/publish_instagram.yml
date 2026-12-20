@@ -1,0 +1,51 @@
+name: Publish Menu to Instagram (Worker)
+
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: 'Data da pubblicare (YYYY-MM-DD). Lascia vuoto per oggi.'
+        required: false
+        default: ''
+
+jobs:
+  publish-instagram:
+    runs-on: ubuntu-latest
+    env:
+      TZ: "Europe/Rome"
+      WORKER_PUBLISH_URL: "https://mense-unipi-worker.unipi-lamappa.workers.dev/api/admin/publish-ig"
+    steps:
+      - name: Chiama /api/admin/publish-ig sul Cloudflare Worker
+        env:
+          BOT_SECRET: ${{ secrets.BOT_SECRET }}
+          INPUT_DATE: ${{ github.event.inputs.date }}
+        run: |
+          if [ -z "$BOT_SECRET" ]; then
+            echo "ERRORE: secret BOT_SECRET non configurato su GitHub."
+            exit 1
+          fi
+          TARGET_URL="$WORKER_PUBLISH_URL"
+          if [ -n "$INPUT_DATE" ]; then
+            if ! printf '%s' "$INPUT_DATE" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'; then
+              echo "ERRORE: formato data non valido ('$INPUT_DATE'), usa YYYY-MM-DD."
+              exit 1
+            fi
+            TARGET_URL="${TARGET_URL}?date=${INPUT_DATE}"
+          fi
+          RESP_FILE="$(mktemp)"
+          HTTP_CODE="$(curl -sS -o "$RESP_FILE" -w "%{http_code}" \
+            -X POST "$TARGET_URL" \
+            -H "Authorization: Bearer ${BOT_SECRET}")"
+          echo "HTTP ${HTTP_CODE}"
+          cat "$RESP_FILE"
+          echo ""
+          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+            exit 1
+          fi
+          python3 -c '
+          import json, sys
+          data = json.load(open(sys.argv[1]))
+          if not data.get("ok"):
+              print("Pubblicazione non riuscita:", data.get("reason") or data.get("error") or data)
+              sys.exit(1)
+          ' "$RESP_FILE"
