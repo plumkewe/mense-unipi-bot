@@ -1110,6 +1110,21 @@ async function publishInstagramFromPostsBranch(env, forceDateIso = null) {
 
   const graphBase = "https://graph.facebook.com/v22.0";
   const caption = `Menù Mensa ${canteenId.charAt(0).toUpperCase() + canteenId.slice(1)} | ${dateIso}\n#doveunipi #cibounipibot #mensa #dsu`;
+
+  async function waitForIgContainer(cid, maxAttempts = 15, delayMs = 3000) {
+    for (let i = 0; i < maxAttempts; i++) {
+      const st = await fetch(
+        `${graphBase}/${cid}?fields=status_code,status&access_token=${encodeURIComponent(env.IG_ACCESS_TOKEN)}`
+      ).then((x) => x.json());
+      if (st.status_code === "FINISHED") return;
+      if (st.status_code === "ERROR" || st.status_code === "EXPIRED") {
+        throw new Error(`IG container ${cid} failed: ${JSON.stringify(st)}`);
+      }
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+    throw new Error(`IG container ${cid} non pronto dopo ${maxAttempts} tentativi`);
+  }
+
   try {
     let containerId;
 
@@ -1120,6 +1135,7 @@ async function publishInstagramFromPostsBranch(env, forceDateIso = null) {
       }).then((x) => x.json());
       if (!r.id) throw new Error(`IG container error: ${JSON.stringify(r)}`);
       containerId = r.id;
+      await waitForIgContainer(containerId);
     } else {
       const children = [];
       for (const u of validUrls) {
@@ -1128,6 +1144,7 @@ async function publishInstagramFromPostsBranch(env, forceDateIso = null) {
           body: new URLSearchParams({ image_url: u, is_carousel_item: "true", access_token: env.IG_ACCESS_TOKEN }),
         }).then((x) => x.json());
         if (!r.id) throw new Error(`IG carousel item error: ${JSON.stringify(r)}`);
+        await waitForIgContainer(r.id);
         children.push(r.id);
       }
       const r = await fetch(`${graphBase}/${env.IG_USER_ID}/media`, {
@@ -1141,6 +1158,7 @@ async function publishInstagramFromPostsBranch(env, forceDateIso = null) {
       }).then((x) => x.json());
       if (!r.id) throw new Error(`IG carousel error: ${JSON.stringify(r)}`);
       containerId = r.id;
+      await waitForIgContainer(containerId);
     }
 
     const pub = await fetch(`${graphBase}/${env.IG_USER_ID}/media_publish`, {
