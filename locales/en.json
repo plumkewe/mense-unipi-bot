@@ -88,6 +88,7 @@
   "menu.no_dishes_date": "No dishes available for this date.",
   "menu.future_closure": "Closed from {start} to {end} for holidays",
   "menu.bon_appetit": "Enjoy your meal!",
+  "menu.contribute_cta": "At the canteen? Help us improve the service by sending a photo of your tray with /contribuisci.",
 
   "canteen.hours_title": "CANTEEN HOURS",
   "canteen.takeaway_hours_title": "TAKEAWAY HOURS",
@@ -193,7 +194,6 @@
   "contribute.btn_snap": "TAKE A PHOTO",
   "contribute.btn_another": "SEND ANOTHER PHOTO",
   "contribute.btn_cancel": "CANCEL",
-  "contribute.btn_menu": "MENU",
   "contribute.prompt_title": "SNAP AND SEND",
   "contribute.prompt_body": "Tap the paperclip icon below, choose Camera (or File for original quality) and send the tray photo.\nYou can add the canteen name in the caption.",
   "contribute.cancelled": "Upload cancelled.",

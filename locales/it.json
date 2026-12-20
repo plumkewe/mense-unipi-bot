@@ -88,6 +88,7 @@
   "menu.no_dishes_date": "Nessun piatto disponibile per questa data.",
   "menu.future_closure": "Chiusa dal {start} al {end} per festività",
   "menu.bon_appetit": "Buon appetito!",
+  "menu.contribute_cta": "Sei in mensa? Aiutaci a migliorare il servizio inviando la foto del tuo vassoio con /contribuisci.",
 
   "canteen.hours_title": "ORARI MENSA",
   "canteen.takeaway_hours_title": "ORARI PRENDI E VAI",
@@ -193,7 +194,6 @@
   "contribute.btn_snap": "SCATTA LA FOTO",
   "contribute.btn_another": "INVIA UN'ALTRA FOTO",
   "contribute.btn_cancel": "ANNULLA",
-  "contribute.btn_menu": "MENU",
   "contribute.prompt_title": "SCATTA E INVIA",
   "contribute.prompt_body": "Tocca l'icona graffetta in basso, scegli Fotocamera (o File per la qualità originale) e invia la foto del vassoio.\nPuoi aggiungere nella didascalia il nome della mensa.",
   "contribute.cancelled": "Invio annullato.",

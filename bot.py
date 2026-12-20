@@ -1819,6 +1819,17 @@ def build_canteen_rich_message(
     except Exception:
         current_date = ref_today
 
+    show_contrib_cta = (
+        current_date == ref_today
+        and not is_closed
+        and isinstance(day_menu, dict)
+        and isinstance(meal_menu, dict)
+        and bool(meal_menu)
+        and has_any_dish
+    )
+    if show_contrib_cta:
+        blocks.append(_rich_blockquote(t("menu.contribute_cta", lang_norm)))
+
     tomorrow_date = ref_today + timedelta(days=1)
     other_meal = "Cena" if meal_type_clean.lower() == "pranzo" else "Pranzo"
     other_meal_label = t("btn.dinner" if other_meal == "Cena" else "btn.lunch", lang_norm)
@@ -1835,6 +1846,8 @@ def build_canteen_rich_message(
     fallback_text = _format_menu_fallback_text(date_str, meal_type_clean, canteen_id, lang_norm)
     if notice_fb:
         fallback_text = f"{fallback_text}\n\n*{_escape_md(t('closures_notice.title', lang_norm))}*\n" + "\n".join(notice_fb)
+    if show_contrib_cta:
+        fallback_text = f"{fallback_text}\n\n> {t('menu.contribute_cta', lang_norm)}"
     return _ui_cache_set(cache_key, (blocks, fallback_text, _rich_rows_to_inline_markup(btn_rows)))  # type: ignore[return-value]
 
 
@@ -2416,10 +2429,7 @@ def build_contribute_saved_rich_message(
 ) -> Tuple[list, str, InlineKeyboardMarkup]:
     """Costruisce il messaggio Rich di conferma dopo il salvataggio della foto nel canale."""
     lang_norm = resolve_lang(lang)
-    btn_rows = [[
-        {"text": t("contribute.btn_another", lang_norm), "callback_data": "contrib|start"},
-        {"text": t("contribute.btn_menu", lang_norm), "callback_data": "sel_canteen|reset"},
-    ]]
+    btn_rows = [[{"text": t("contribute.btn_another", lang_norm), "callback_data": "contrib|start"}]]
     blocks: list = [
         {"type": "heading", "size": 1, "text": t("contribute.saved_title", lang_norm)},
         {"type": "paragraph", "text": t("contribute.saved_body", lang_norm)},
