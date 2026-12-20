@@ -361,6 +361,47 @@ async function fetchDsuWeek(dsuBaseUrl, cookieHeader, timestampSec, tipoMenuId) 
   return res.json();
 }
 
+async function runBatchChunked(db, stmts, chunkSize = 250) {
+  const results = [];
+  for (let i = 0; i < stmts.length; i += chunkSize) {
+    const res = await db.batch(stmts.slice(i, i + chunkSize));
+    results.push(...res);
+  }
+  return results;
+}
+
+async function ensureMissingDishesBatched(db, aggregated, dishIdByNorm, recipeCodeByNorm, nowMs) {
+  const missing = new Map();
+  for (const coursesObj of aggregated.values()) {
+    for (const dMap of Object.values(coursesObj)) {
+      for (const d of dMap.values()) {
+        if (!dishIdByNorm.has(d.name_norm) && !missing.has(d.name_norm)) {
+          missing.set(d.name_norm, d);
+        }
+      }
+    }
+  }
+  if (missing.size === 0) return;
+
+  const stmts = [...missing.values()].map((d) =>
+    db
+      .prepare(
+        "INSERT INTO dishes (dsu_piatto_id, name_it, name_norm, recipe_code, updated_at_ms) VALUES (?, ?, ?, ?, ?) " +
+          "ON CONFLICT(name_norm) DO UPDATE SET dsu_piatto_id = COALESCE(dishes.dsu_piatto_id, excluded.dsu_piatto_id), " +
+          "recipe_code = COALESCE(dishes.recipe_code, excluded.recipe_code), updated_at_ms = excluded.updated_at_ms " +
+          "RETURNING dish_id, name_norm"
+      )
+      .bind(d.dsu_piatto_id, d.name_it, d.name_norm, recipeCodeByNorm.get(d.name_norm) || null, nowMs)
+  );
+  const res = await runBatchChunked(db, stmts);
+  for (const r of res) {
+    const row = r && r.results && r.results[0];
+    if (row && row.dish_id && row.name_norm) {
+      dishIdByNorm.set(row.name_norm, row.dish_id);
+    }
+  }
+}
+
 async function runMenuScrape(env, targetSite = null, targetCanteenId = null) {
   const db = env.DB;
   const startedMs = Date.now();
@@ -484,18 +525,27 @@ async function runMenuScrape(env, targetSite = null, targetCanteenId = null) {
     }
   }
 
-  // Confronta content_hash con menu_days esistenti: scrivi SOLO i giorni cambiati
-  const { results: existingDays } = await db
-    .prepare("SELECT menu_day_id, site_id, date_iso, meal_type, content_hash FROM menu_days WHERE date_iso >= ?")
-    .bind(todayIso)
-    .all();
+  // Precarica in un solo batch (1 subrequest) giorni esistenti, piatti, ricette e menu_items futuri
+  const [existingDaysRes, existingDishesRes, existingRecipesRes, existingItemsRes] = await db.batch([
+    db.prepare("SELECT menu_day_id, site_id, date_iso, meal_type, content_hash FROM menu_days WHERE date_iso >= ?").bind(todayIso),
+    db.prepare("SELECT dish_id, name_norm FROM dishes"),
+    db.prepare("SELECT recipe_code, name_norm FROM recipes WHERE recipe_kind = 'dish'"),
+    db
+      .prepare(
+        "SELECT mi.menu_item_id, mi.menu_day_id, mi.course_key, mi.dish_id " +
+          "FROM menu_items mi JOIN menu_days md ON md.menu_day_id = mi.menu_day_id WHERE md.date_iso >= ?"
+      )
+      .bind(todayIso),
+  ]);
+  const existingDays = existingDaysRes.results || [];
   const existingMap = new Map(
-    (existingDays || []).map((r) => [`${r.site_id}|${r.date_iso}|${r.meal_type}`, r])
+    existingDays.map((r) => [`${r.site_id}|${r.date_iso}|${r.meal_type}`, r])
   );
-
-  // Carica mappa dishes esistente
-  const { results: existingDishes } = await db.prepare("SELECT dish_id, name_norm FROM dishes").all();
-  const dishIdByNorm = new Map((existingDishes || []).map((r) => [r.name_norm, r.dish_id]));
+  const dishIdByNorm = new Map((existingDishesRes.results || []).map((r) => [r.name_norm, r.dish_id]));
+  const recipeCodeByNorm = new Map((existingRecipesRes.results || []).map((r) => [r.name_norm, r.recipe_code]));
+  const existingItemIdByKey = new Map(
+    (existingItemsRes.results || []).map((r) => [`${r.menu_day_id}|${r.course_key}|${r.dish_id}`, r.menu_item_id])
+  );
 
   let daysChecked = 0;
   let daysUpdated = 0;
@@ -503,7 +553,7 @@ async function runMenuScrape(env, targetSite = null, targetCanteenId = null) {
   const nowMs = Date.now();
 
   // Modalità singola mensa: aggiorna SOLO i collegamenti menu_item_canteens di targetCanteenId
-  // senza cancellare i piatti delle altre mense del sito.
+  // usando db.batch() per restare ampiamente sotto il limite Free di 50 subrequest.
   if (targetCanteenId) {
     if (errorMsg || aggregated.size === 0) {
       const finishedMs = Date.now();
@@ -518,112 +568,116 @@ async function runMenuScrape(env, targetSite = null, targetCanteenId = null) {
       return { ok: status !== "error", status, canteen_id: targetCanteenId, days_checked: daysChecked, days_updated: 0, dishes_seen: dishesSeen, error: errorMsg };
     }
 
-    // Assicura che tutti i piatti siano in `dishes`
-    for (const coursesObj of aggregated.values()) {
-      for (const dMap of Object.values(coursesObj)) {
-        for (const d of dMap.values()) {
-          if (!dishIdByNorm.has(d.name_norm)) {
-            const rec = await db
-              .prepare("SELECT recipe_code FROM recipes WHERE recipe_kind = 'dish' AND name_norm = ? LIMIT 1")
-              .bind(d.name_norm)
-              .first();
-            const ins = await db
-              .prepare(
-                "INSERT INTO dishes (dsu_piatto_id, name_it, name_norm, recipe_code, updated_at_ms) VALUES (?, ?, ?, ?, ?) " +
-                  "ON CONFLICT(name_norm) DO UPDATE SET dsu_piatto_id = COALESCE(dishes.dsu_piatto_id, excluded.dsu_piatto_id), " +
-                  "recipe_code = COALESCE(dishes.recipe_code, excluded.recipe_code), updated_at_ms = excluded.updated_at_ms " +
-                  "RETURNING dish_id"
-              )
-              .bind(d.dsu_piatto_id, d.name_it, d.name_norm, rec ? rec.recipe_code : null, nowMs)
-              .first();
-            if (ins && ins.dish_id) dishIdByNorm.set(d.name_norm, ins.dish_id);
-          }
-        }
-      }
-    }
+    await ensureMissingDishesBatched(db, aggregated, dishIdByNorm, recipeCodeByNorm, nowMs);
 
-    // Rimuove solo le associazioni future della singola mensa
-    await db
-      .prepare(
-        "DELETE FROM menu_item_canteens WHERE canteen_id = ? AND menu_item_id IN (" +
-          "SELECT mi.menu_item_id FROM menu_items mi JOIN menu_days md ON md.menu_day_id = mi.menu_day_id WHERE md.date_iso >= ?" +
-          ")"
-      )
-      .bind(targetCanteenId, todayIso)
-      .run();
-
-    for (const [dayKey, coursesObj] of aggregated.entries()) {
-      daysChecked++;
+    // 1 batch upsert per tutti i menu_days della mensa
+    const dayKeys = [...aggregated.keys()];
+    const dayUpsertStmts = dayKeys.map((dayKey) => {
       const [siteId, dateIso, mealType] = dayKey.split("|");
-      const dayRow = await db
+      return db
         .prepare(
           "INSERT INTO menu_days (site_id, date_iso, meal_type, content_hash, updated_at_ms) VALUES (?, ?, ?, ?, ?) " +
             "ON CONFLICT(site_id, date_iso, meal_type) DO UPDATE SET updated_at_ms = excluded.updated_at_ms " +
             "RETURNING menu_day_id"
         )
-        .bind(siteId, dateIso, mealType, `single:${targetCanteenId}:${nowMs}`, nowMs)
-        .first();
-      const menuDayId = dayRow.menu_day_id;
+        .bind(siteId, dateIso, mealType, `single:${targetCanteenId}:${nowMs}`, nowMs);
+    });
+    const dayUpsertRes = await runBatchChunked(db, dayUpsertStmts);
+    const menuDayIdByKey = new Map();
+    for (let i = 0; i < dayKeys.length; i++) {
+      const row = dayUpsertRes[i] && dayUpsertRes[i].results && dayUpsertRes[i].results[0];
+      if (row && row.menu_day_id) menuDayIdByKey.set(dayKeys[i], row.menu_day_id);
+    }
 
+    // 1 batch insert solo per i menu_items mancanti
+    const missingItemSpecs = [];
+    const seenMissingItemKeys = new Set();
+    const linkItemIds = new Set();
+    for (const [dayKey, coursesObj] of aggregated.entries()) {
+      daysChecked++;
+      const menuDayId = menuDayIdByKey.get(dayKey);
+      if (!menuDayId) continue;
       for (const [cat, dMap] of Object.entries(coursesObj)) {
         const cOrder = COURSE_ORDER[cat] || 99;
         for (const d of dMap.values()) {
           dishesSeen++;
           const dishId = dishIdByNorm.get(d.name_norm);
           if (!dishId) continue;
-          let miRow = await db
-            .prepare("SELECT menu_item_id FROM menu_items WHERE menu_day_id = ? AND course_key = ? AND dish_id = ? LIMIT 1")
-            .bind(menuDayId, cat, dishId)
-            .first();
-          if (!miRow) {
-            miRow = await db
-              .prepare("INSERT INTO menu_items (menu_day_id, course_key, course_order, dish_id, dsu_link_path) VALUES (?, ?, ?, ?, ?) RETURNING menu_item_id")
-              .bind(menuDayId, cat, cOrder, dishId, d.path)
-              .first();
-          }
-          if (miRow && miRow.menu_item_id) {
-            await db
-              .prepare("INSERT OR IGNORE INTO menu_item_canteens (menu_item_id, canteen_id) VALUES (?, ?)")
-              .bind(miRow.menu_item_id, targetCanteenId)
-              .run();
+          const itemKey = `${menuDayId}|${cat}|${dishId}`;
+          const existingMiId = existingItemIdByKey.get(itemKey);
+          if (existingMiId) {
+            linkItemIds.add(existingMiId);
+          } else if (!seenMissingItemKeys.has(itemKey)) {
+            seenMissingItemKeys.add(itemKey);
+            missingItemSpecs.push({ menuDayId, cat, cOrder, dishId, path: d.path, itemKey });
           }
         }
       }
       daysUpdated++;
     }
 
-    // Pulizia voci orfane (nessuna mensa rimasta collegata)
-    await db
-      .prepare(
-        "DELETE FROM menu_items WHERE menu_day_id IN (SELECT menu_day_id FROM menu_days WHERE date_iso >= ?) " +
-          "AND NOT EXISTS (SELECT 1 FROM menu_item_canteens mic WHERE mic.menu_item_id = menu_items.menu_item_id)"
-      )
-      .bind(todayIso)
-      .run();
-    await db
-      .prepare(
-        "DELETE FROM menu_days WHERE date_iso >= ? " +
-          "AND NOT EXISTS (SELECT 1 FROM menu_items mi WHERE mi.menu_day_id = menu_days.menu_day_id)"
-      )
-      .bind(todayIso)
-      .run();
+    if (missingItemSpecs.length > 0) {
+      const miInsertStmts = missingItemSpecs.map((spec) =>
+        db
+          .prepare(
+            "INSERT INTO menu_items (menu_day_id, course_key, course_order, dish_id, dsu_link_path) VALUES (?, ?, ?, ?, ?) " +
+              "RETURNING menu_item_id"
+          )
+          .bind(spec.menuDayId, spec.cat, spec.cOrder, spec.dishId, spec.path)
+      );
+      const miInsertRes = await runBatchChunked(db, miInsertStmts);
+      for (let i = 0; i < missingItemSpecs.length; i++) {
+        const row = miInsertRes[i] && miInsertRes[i].results && miInsertRes[i].results[0];
+        if (row && row.menu_item_id) {
+          existingItemIdByKey.set(missingItemSpecs[i].itemKey, row.menu_item_id);
+          linkItemIds.add(row.menu_item_id);
+        }
+      }
+    }
 
-    await db
-      .prepare("INSERT OR REPLACE INTO dataset_meta (key, value, updated_at_ms) VALUES ('bootstrap_version', ?, ?)")
-      .bind(String(nowMs), nowMs)
-      .run();
-
+    // 1 batch finale: reset link mensa + reinserimento link + pulizia orfani + bootstrap_version + scrape_runs
     const finishedMs = Date.now();
-    await db
-      .prepare(
-        "INSERT INTO scrape_runs (job_type, site_id, started_at_ms, finished_at_ms, duration_ms, days_checked, days_updated, dishes_seen, status, error_message) " +
-          "VALUES ('menu', ?, ?, ?, ?, ?, ?, ?, 'success', NULL)"
-      )
-      .bind(`${targetSite || "unipi"}:${targetCanteenId}`, startedMs, finishedMs, finishedMs - startedMs, daysChecked, daysUpdated, dishesSeen)
-      .run();
+    const finalStmts = [
+      db
+        .prepare(
+          "DELETE FROM menu_item_canteens WHERE canteen_id = ? AND menu_item_id IN (" +
+            "SELECT mi.menu_item_id FROM menu_items mi JOIN menu_days md ON md.menu_day_id = mi.menu_day_id WHERE md.date_iso >= ?" +
+            ")"
+        )
+        .bind(targetCanteenId, todayIso),
+      ...[...linkItemIds].map((miId) =>
+        db
+          .prepare("INSERT OR IGNORE INTO menu_item_canteens (menu_item_id, canteen_id) VALUES (?, ?)")
+          .bind(miId, targetCanteenId)
+      ),
+      db
+        .prepare(
+          "DELETE FROM menu_items WHERE menu_day_id IN (SELECT menu_day_id FROM menu_days WHERE date_iso >= ?) " +
+            "AND NOT EXISTS (SELECT 1 FROM menu_item_canteens mic WHERE mic.menu_item_id = menu_items.menu_item_id)"
+        )
+        .bind(todayIso),
+      db
+        .prepare(
+          "DELETE FROM menu_days WHERE date_iso >= ? " +
+            "AND NOT EXISTS (SELECT 1 FROM menu_items mi WHERE mi.menu_day_id = menu_days.menu_day_id)"
+        )
+        .bind(todayIso),
+      db
+        .prepare("INSERT OR REPLACE INTO dataset_meta (key, value, updated_at_ms) VALUES ('bootstrap_version', ?, ?)")
+        .bind(String(nowMs), nowMs),
+      db
+        .prepare(
+          "INSERT INTO scrape_runs (job_type, site_id, started_at_ms, finished_at_ms, duration_ms, days_checked, days_updated, dishes_seen, status, error_message) " +
+            "VALUES ('menu', ?, ?, ?, ?, ?, ?, ?, 'success', NULL)"
+        )
+        .bind(`${targetSite || "unipi"}:${targetCanteenId}`, startedMs, finishedMs, finishedMs - startedMs, daysChecked, daysUpdated, dishesSeen),
+    ];
+    await runBatchChunked(db, finalStmts);
     return { ok: true, status: "success", canteen_id: targetCanteenId, days_checked: daysChecked, days_updated: daysUpdated, dishes_seen: dishesSeen, error: null };
   }
 
+  // Modalità intero sito: batching completo anche per content_hash cambiati
+  const changedDays = [];
   for (const [dayKey, coursesObj] of aggregated.entries()) {
     daysChecked++;
     const [siteId, dateIso, mealType] = dayKey.split("|");
@@ -637,90 +691,97 @@ async function runMenuScrape(env, targetSite = null, targetCanteenId = null) {
     const newHash = await computeMealHash(mealDataForHash);
     const prev = existingMap.get(dayKey);
     if (prev && prev.content_hash === newHash) continue;
-
-    // Assicura che tutti i piatti siano in `dishes` (agganciando `recipes` se esiste match)
-    for (const dMap of Object.values(coursesObj)) {
-      for (const d of dMap.values()) {
-        if (!dishIdByNorm.has(d.name_norm)) {
-          const rec = await db
-            .prepare("SELECT recipe_code FROM recipes WHERE recipe_kind = 'dish' AND name_norm = ? LIMIT 1")
-            .bind(d.name_norm)
-            .first();
-          const ins = await db
-            .prepare(
-              "INSERT INTO dishes (dsu_piatto_id, name_it, name_norm, recipe_code, updated_at_ms) VALUES (?, ?, ?, ?, ?) " +
-                "ON CONFLICT(name_norm) DO UPDATE SET dsu_piatto_id = COALESCE(dishes.dsu_piatto_id, excluded.dsu_piatto_id), " +
-                "recipe_code = COALESCE(dishes.recipe_code, excluded.recipe_code), updated_at_ms = excluded.updated_at_ms " +
-                "RETURNING dish_id"
-            )
-            .bind(d.dsu_piatto_id, d.name_it, d.name_norm, rec ? rec.recipe_code : null, nowMs)
-            .first();
-          if (ins && ins.dish_id) dishIdByNorm.set(d.name_norm, ins.dish_id);
-        }
-      }
-    }
-
-    const dayRow = await db
-      .prepare(
-        "INSERT INTO menu_days (site_id, date_iso, meal_type, content_hash, updated_at_ms) VALUES (?, ?, ?, ?, ?) " +
-          "ON CONFLICT(site_id, date_iso, meal_type) DO UPDATE SET content_hash = excluded.content_hash, updated_at_ms = excluded.updated_at_ms " +
-          "RETURNING menu_day_id"
-      )
-      .bind(siteId, dateIso, mealType, newHash, nowMs)
-      .first();
-    const menuDayId = dayRow.menu_day_id;
-
-    await db.prepare("DELETE FROM menu_items WHERE menu_day_id = ?").bind(menuDayId).run();
-    for (const [cat, dMap] of Object.entries(coursesObj)) {
-      const cOrder = COURSE_ORDER[cat] || 99;
-      for (const d of dMap.values()) {
-        const dishId = dishIdByNorm.get(d.name_norm);
-        if (!dishId) continue;
-        const miRow = await db
-          .prepare(
-            "INSERT INTO menu_items (menu_day_id, course_key, course_order, dish_id, dsu_link_path) VALUES (?, ?, ?, ?, ?) RETURNING menu_item_id"
-          )
-          .bind(menuDayId, cat, cOrder, dishId, d.path)
-          .first();
-        if (miRow && miRow.menu_item_id && d.canteen_ids.size > 0) {
-          const stmts = [...d.canteen_ids].map((cid) =>
-            db.prepare("INSERT OR IGNORE INTO menu_item_canteens (menu_item_id, canteen_id) VALUES (?, ?)").bind(miRow.menu_item_id, cid)
-          );
-          await db.batch(stmts);
-        }
-      }
-    }
-    daysUpdated++;
+    changedDays.push({ dayKey, siteId, dateIso, mealType, newHash, coursesObj });
   }
 
-  // Rimuove eventuali menu_days futuri obsoleti solo per i siti scrappati interamente senza errori
-  for (const prev of existingDays || []) {
+  if (changedDays.length > 0) {
+    await ensureMissingDishesBatched(db, aggregated, dishIdByNorm, recipeCodeByNorm, nowMs);
+
+    const dayUpsertRes = await runBatchChunked(
+      db,
+      changedDays.map((cd) =>
+        db
+          .prepare(
+            "INSERT INTO menu_days (site_id, date_iso, meal_type, content_hash, updated_at_ms) VALUES (?, ?, ?, ?, ?) " +
+              "ON CONFLICT(site_id, date_iso, meal_type) DO UPDATE SET content_hash = excluded.content_hash, updated_at_ms = excluded.updated_at_ms " +
+              "RETURNING menu_day_id"
+          )
+          .bind(cd.siteId, cd.dateIso, cd.mealType, cd.newHash, nowMs)
+      )
+    );
+
+    const deleteItemStmts = [];
+    const miInsertSpecs = [];
+    for (let i = 0; i < changedDays.length; i++) {
+      const row = dayUpsertRes[i] && dayUpsertRes[i].results && dayUpsertRes[i].results[0];
+      if (!row || !row.menu_day_id) continue;
+      const menuDayId = row.menu_day_id;
+      deleteItemStmts.push(db.prepare("DELETE FROM menu_items WHERE menu_day_id = ?").bind(menuDayId));
+      for (const [cat, dMap] of Object.entries(changedDays[i].coursesObj)) {
+        const cOrder = COURSE_ORDER[cat] || 99;
+        for (const d of dMap.values()) {
+          const dishId = dishIdByNorm.get(d.name_norm);
+          if (!dishId) continue;
+          miInsertSpecs.push({ menuDayId, cat, cOrder, dishId, path: d.path, canteenIds: [...d.canteen_ids] });
+        }
+      }
+      daysUpdated++;
+    }
+    if (deleteItemStmts.length > 0) await runBatchChunked(db, deleteItemStmts);
+
+    if (miInsertSpecs.length > 0) {
+      const miInsertRes = await runBatchChunked(
+        db,
+        miInsertSpecs.map((spec) =>
+          db
+            .prepare(
+              "INSERT INTO menu_items (menu_day_id, course_key, course_order, dish_id, dsu_link_path) VALUES (?, ?, ?, ?, ?) RETURNING menu_item_id"
+            )
+            .bind(spec.menuDayId, spec.cat, spec.cOrder, spec.dishId, spec.path)
+        )
+      );
+      const linkStmts = [];
+      for (let i = 0; i < miInsertSpecs.length; i++) {
+        const row = miInsertRes[i] && miInsertRes[i].results && miInsertRes[i].results[0];
+        if (!row || !row.menu_item_id) continue;
+        for (const cid of miInsertSpecs[i].canteenIds) {
+          linkStmts.push(
+            db.prepare("INSERT OR IGNORE INTO menu_item_canteens (menu_item_id, canteen_id) VALUES (?, ?)").bind(row.menu_item_id, cid)
+          );
+        }
+      }
+      if (linkStmts.length > 0) await runBatchChunked(db, linkStmts);
+    }
+  }
+
+  // Rimuove eventuali menu_days futuri obsoleti + aggiorna dataset_meta e scrape_runs in 1 batch
+  const cleanupStmts = [];
+  for (const prev of existingDays) {
     if (targetSite && prev.site_id !== targetSite) continue;
     if (failedSites.has(prev.site_id) || !sitesWithData.has(prev.site_id)) continue;
     const prevKey = `${prev.site_id}|${prev.date_iso}|${prev.meal_type}`;
     if (!aggregated.has(prevKey)) {
-      await db.prepare("DELETE FROM menu_items WHERE menu_day_id = ?").bind(prev.menu_day_id).run();
-      await db.prepare("DELETE FROM menu_days WHERE menu_day_id = ?").bind(prev.menu_day_id).run();
+      cleanupStmts.push(db.prepare("DELETE FROM menu_items WHERE menu_day_id = ?").bind(prev.menu_day_id));
+      cleanupStmts.push(db.prepare("DELETE FROM menu_days WHERE menu_day_id = ?").bind(prev.menu_day_id));
       daysUpdated++;
     }
   }
-
   if (daysUpdated > 0) {
-    await db
-      .prepare("INSERT OR REPLACE INTO dataset_meta (key, value, updated_at_ms) VALUES ('bootstrap_version', ?, ?)")
-      .bind(String(nowMs), nowMs)
-      .run();
+    cleanupStmts.push(
+      db.prepare("INSERT OR REPLACE INTO dataset_meta (key, value, updated_at_ms) VALUES ('bootstrap_version', ?, ?)").bind(String(nowMs), nowMs)
+    );
   }
-
   const finishedMs = Date.now();
   const status = errorMsg ? (daysChecked > 0 ? "partial" : "error") : "success";
-  await db
-    .prepare(
-      "INSERT INTO scrape_runs (job_type, site_id, started_at_ms, finished_at_ms, duration_ms, days_checked, days_updated, dishes_seen, status, error_message) " +
-        "VALUES ('menu', ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-    )
-    .bind(targetSite, startedMs, finishedMs, finishedMs - startedMs, daysChecked, daysUpdated, dishesSeen, status, errorMsg)
-    .run();
+  cleanupStmts.push(
+    db
+      .prepare(
+        "INSERT INTO scrape_runs (job_type, site_id, started_at_ms, finished_at_ms, duration_ms, days_checked, days_updated, dishes_seen, status, error_message) " +
+          "VALUES ('menu', ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+      )
+      .bind(targetSite, startedMs, finishedMs, finishedMs - startedMs, daysChecked, daysUpdated, dishesSeen, status, errorMsg)
+  );
+  await runBatchChunked(db, cleanupStmts);
 
   return { ok: status !== "error", status, days_checked: daysChecked, days_updated: daysUpdated, dishes_seen: dishesSeen, error: errorMsg };
 }
@@ -1180,7 +1241,7 @@ async function publishInstagramFromPostsBranch(env, forceDateIso = null) {
   const graphBase = "https://graph.facebook.com/v22.0";
   const caption = await buildInstagramCaptionFromDb(db, dateIso, canteenId, hasPranzo, hasCena);
 
-  async function waitForIgContainer(cid, maxAttempts = 15, delayMs = 3000) {
+  async function waitForIgContainer(cid, maxAttempts = 10, delayMs = 3000) {
     for (let i = 0; i < maxAttempts; i++) {
       const st = await fetch(
         `${graphBase}/${cid}?fields=status_code,status&access_token=${encodeURIComponent(env.IG_ACCESS_TOKEN)}`
@@ -1534,24 +1595,34 @@ export default {
 
   async scheduled(event, env, ctx) {
     const { hour, minute, dateIso } = getRomeNowParts(new Date());
-    if (hour === 0 && minute < 3) {
-      ctx.waitUntil(runMenuScrape(env, "unipi", "martiri"));
-    } else if (hour === 0 && minute >= 4 && minute < 8) {
-      ctx.waitUntil(runMenuScrape(env, "unipi", "betti"));
-    } else if (hour === 0 && minute >= 8 && minute < 15) {
-      ctx.waitUntil(runMenuScrape(env, "unipi", "cammeo"));
-    } else if (hour === 1) {
-      ctx.waitUntil(
-        triggerGithubWorkflow(env, "generate_images.yml", { date: dateIso }).catch((e) =>
-          console.error("Trigger generate_images fallito:", e)
-        )
-      );
-    } else if (hour >= 9 && hour < 22) {
-      ctx.waitUntil(
-        publishInstagramFromPostsBranch(env, null).catch((e) =>
-          console.error("Publish IG fallito:", e)
-        )
-      );
+    const cron = String(event?.cron || "");
+
+    if (cron === "1,5,10 22,23 * * *") {
+      if (hour !== 0) return;
+      if (minute < 4) {
+        ctx.waitUntil(runMenuScrape(env, "unipi", "martiri"));
+      } else if (minute < 8) {
+        ctx.waitUntil(runMenuScrape(env, "unipi", "betti"));
+      } else if (minute < 15) {
+        ctx.waitUntil(runMenuScrape(env, "unipi", "cammeo"));
+      }
+      return;
+    }
+
+    if (cron === "0 * * * *" || !cron) {
+      if (hour === 1) {
+        ctx.waitUntil(
+          triggerGithubWorkflow(env, "generate_images.yml", { date: dateIso }).catch((e) =>
+            console.error("Trigger generate_images fallito:", e)
+          )
+        );
+      } else if (hour >= 9 && hour < 22) {
+        ctx.waitUntil(
+          publishInstagramFromPostsBranch(env, null).catch((e) =>
+            console.error("Publish IG fallito:", e)
+          )
+        );
+      }
     }
   },
 };

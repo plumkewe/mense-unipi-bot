@@ -5,14 +5,14 @@ compatibility_date = "2025-01-01"
 [observability]
 enabled = true
 
-# Cron trigger UTC (il Worker controlla ora/minuto reali Europe/Rome, zero dst_update.yml):
-# - 00:00 / 00:05 / 00:10 IT: scraping Pisa (martiri / betti / cammeo, ~15 fetch ciascuno)
-# - 01:00 IT: workflow_dispatch di generate_images.yml (GitHub Actions -> branch orfano 'posts')
-# - 09:00 IT: pubblicazione Instagram via Meta Graph API (URL raw branch 'posts', lock su D1)
+# Cron trigger UTC (il Worker controlla ora/minuto reali Europe/Rome + event.cron, zero dst_update.yml):
+# - 00:01 / 00:05 / 00:10 IT: scraping Pisa (martiri / betti / cammeo, ~20-24 subrequest totali ciascuno)
+# - 01:xx IT: workflow_dispatch di generate_images.yml (GitHub Actions -> branch orfano 'posts')
+# - 09:xx-21:xx IT: pubblicazione Instagram via Meta Graph API (catch-up con lock su D1)
 [triggers]
 crons = [
   "0 * * * *",
-  "5,10 22,23 * * *"
+  "1,5,10 22,23 * * *"
 ]
 
 [[d1_databases]]
