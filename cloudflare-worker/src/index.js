@@ -1075,6 +1075,74 @@ async function triggerGithubWorkflow(env, workflowFile, inputs = {}) {
   }
 }
 
+async function buildInstagramCaptionFromDb(db, dateIso, canteenId, hasPranzo, hasCena) {
+  const [y, m, d] = dateIso.split("-");
+  const dateIt = `${d}.${m}.${y}`;
+  const canteenRow = await db
+    .prepare("SELECT site_id, name FROM canteens WHERE canteen_id = ?")
+    .bind(canteenId)
+    .first();
+  const siteId = (canteenRow && canteenRow.site_id) || "unipi";
+  const canteenName = (canteenRow && canteenRow.name) || `Mensa ${canteenId.charAt(0).toUpperCase() + canteenId.slice(1)}`;
+  const courseOrder = [
+    ["Primi Piatti", "Primi"],
+    ["Secondi Piatti", "Secondi"],
+    ["Contorni", "Contorni"],
+  ];
+
+  const menu = await loadMenuPayload(db, siteId, dateIso, dateIso);
+  const dayData = menu[dateIso] || {};
+
+  function getCourses(mealName) {
+    const mealData = dayData[mealName] || {};
+    const out = [];
+    for (const [courseKey, courseLabel] of courseOrder) {
+      const dishes = Array.isArray(mealData[courseKey]) ? mealData[courseKey] : [];
+      const names = dishes
+        .filter((item) => !item.available_at || item.available_at.length === 0 || item.available_at.includes(canteenName))
+        .map((item) => {
+          const raw = String(item.name || "").trim();
+          return raw ? raw.charAt(0).toUpperCase() + raw.slice(1).toLowerCase() : "";
+        })
+        .filter(Boolean);
+      if (names.length > 0) out.push([courseLabel, names]);
+    }
+    return out;
+  }
+
+  function formatMealBlock(label, courses) {
+    const block = [label];
+    for (const [courseLabel, names] of courses) {
+      block.push(`${courseLabel}:`);
+      for (const name of names) block.push(`  ${name}`);
+    }
+    return block.join("\n");
+  }
+
+  const pranzoCourses = hasPranzo ? getCourses("Pranzo") : [];
+  const cenaCourses = hasCena ? getCourses("Cena") : [];
+
+  const lines = [`${canteenName} - ${dateIt}`, ""];
+  if (hasPranzo && hasCena) {
+    lines.push("Fai swipe per vedere il menu della cena.");
+  } else if (hasPranzo) {
+    lines.push("Oggi solo pranzo disponibile.");
+  } else if (hasCena) {
+    lines.push("Oggi solo cena disponibile.");
+  }
+  lines.push("");
+
+  if (pranzoCourses.length > 0) {
+    lines.push(formatMealBlock("A pranzo:", pranzoCourses), "");
+  }
+  if (cenaCourses.length > 0) {
+    lines.push(formatMealBlock("A cena:", cenaCourses), "");
+  }
+
+  lines.push("Buon appetito!", "", `#doveunipi #cibounipibot #mensa #universita #${canteenId}`);
+  return lines.join("\n").slice(0, 2200);
+}
+
 async function publishInstagramFromPostsBranch(env, forceDateIso = null) {
   if (!env.IG_ACCESS_TOKEN || !env.IG_USER_ID) {
     return { ok: false, skipped: true, reason: "IG_ACCESS_TOKEN / IG_USER_ID non configurati" };
@@ -1094,10 +1162,9 @@ async function publishInstagramFromPostsBranch(env, forceDateIso = null) {
   const repo = env.GITHUB_REPO || "mense-unipi-bot";
   const postsBranch = env.GITHUB_POSTS_BRANCH || "posts";
   const dateCompact = dateIso.replace(/-/g, "");
-  const candidateUrls = [
-    `https://raw.githubusercontent.com/${owner}/${repo}/${postsBranch}/${dateCompact}_pranzo_${canteenId}.jpg`,
-    `https://raw.githubusercontent.com/${owner}/${repo}/${postsBranch}/${dateCompact}_cena_${canteenId}.jpg`,
-  ];
+  const pranzoUrl = `https://raw.githubusercontent.com/${owner}/${repo}/${postsBranch}/${dateCompact}_pranzo_${canteenId}.jpg`;
+  const cenaUrl = `https://raw.githubusercontent.com/${owner}/${repo}/${postsBranch}/${dateCompact}_cena_${canteenId}.jpg`;
+  const candidateUrls = [pranzoUrl, cenaUrl];
 
   const validUrls = [];
   for (const url of candidateUrls) {
@@ -1108,8 +1175,10 @@ async function publishInstagramFromPostsBranch(env, forceDateIso = null) {
     return { ok: false, skipped: true, reason: "no_images_found", checked: candidateUrls };
   }
 
+  const hasPranzo = validUrls.includes(pranzoUrl);
+  const hasCena = validUrls.includes(cenaUrl);
   const graphBase = "https://graph.facebook.com/v22.0";
-  const caption = `Menù Mensa ${canteenId.charAt(0).toUpperCase() + canteenId.slice(1)} | ${dateIso}\n#doveunipi #cibounipibot #mensa #dsu`;
+  const caption = await buildInstagramCaptionFromDb(db, dateIso, canteenId, hasPranzo, hasCena);
 
   async function waitForIgContainer(cid, maxAttempts = 15, delayMs = 3000) {
     for (let i = 0; i < maxAttempts; i++) {
