@@ -17,13 +17,15 @@
  *     GET  /api/user/settings?telegram_id=.. (protetto: profilo condiviso user_profiles + preferenze)
  *     POST /api/user/settings                (protetto: sync non distruttivo detected_lang vs lang)
  *     POST /api/admin/scrape                 (protetto: forza scraping menu)
+ *     POST /api/admin/sync-dove              (protetto: forza sync anagrafica/orari/chiusure da dove-unipi-bot)
  *     POST /api/admin/publish-ig             (protetto: forza publish IG)
  *
  * Secrets opzionali/richiesti (wrangler secret put):
- *   BOT_SECRET      — shared secret per endpoint /api/user/settings e /api/admin/*
- *   GITHUB_TOKEN    — PAT con permesso workflow_dispatch (per generate_images.yml)
- *   IG_ACCESS_TOKEN — token Meta Graph API (opzionale finché il publish gira su Worker)
- *   IG_USER_ID      — user ID Instagram Business
+ *   BOT_SECRET         — shared secret per endpoint /api/user/settings e /api/admin/*
+ *   DOVE_MENSE_API_KEY — chiave read-only (MENSE_API_KEY) su dove-unipi-worker
+ *   GITHUB_TOKEN       — PAT con permesso workflow_dispatch (per generate_images.yml)
+ *   IG_ACCESS_TOKEN    — token Meta Graph API (opzionale finché il publish gira su Worker)
+ *   IG_USER_ID         — user ID Instagram Business
  */
 
 const SUPPORTED_LANGS = new Set(["it", "en"]);
@@ -92,6 +94,8 @@ function jsonResponse(data, status = 200, extraHeaders = {}) {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
       ...extraHeaders,
     },
   });
@@ -153,7 +157,8 @@ function timingSafeEqual(a, b) {
 }
 
 function isAuthorized(request, env) {
-  const expected = String(env.BOT_SECRET || env.TELEGRAM_TOKEN || "").trim();
+  // Fail-closed: richiede esclusivamente BOT_SECRET (mai fallback a TELEGRAM_TOKEN)
+  const expected = String(env.BOT_SECRET || "").trim();
   if (!expected) return false;
   const auth = request.headers.get("Authorization") || "";
   const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
@@ -410,7 +415,7 @@ async function runMenuScrape(env, targetSite = null, targetCanteenId = null) {
   const { dateIso: todayIso } = getRomeNowParts(new Date(startedMs));
   const startMonday = getMondayIso(todayIso);
 
-  const clauses = ["is_active = 1", "menu_url IS NOT NULL"];
+  const clauses = ["is_active = 1", "menu_url IS NOT NULL", "TRIM(menu_url) <> ''"];
   const params = [];
   if (targetSite) {
     clauses.push("site_id = ?");
@@ -794,7 +799,8 @@ async function loadCanteensPayload(db, siteId) {
   const { results: cRows } = await db
     .prepare(
       "SELECT canteen_id, site_id, name, short_name, lat, lon, seats, services_json, website_url, menu_url " +
-        "FROM canteens WHERE is_active = 1 AND site_id = ? ORDER BY sort_order"
+        "FROM canteens WHERE is_active = 1 AND site_id = ? AND menu_url IS NOT NULL AND TRIM(menu_url) <> '' " +
+        "ORDER BY sort_order"
     )
     .bind(siteId)
     .all();
@@ -803,7 +809,8 @@ async function loadCanteensPayload(db, siteId) {
     .prepare(
       "SELECT ch.canteen_id, ch.service_type, ch.weekday, ch.opens_at, ch.closes_at " +
         "FROM canteen_hours ch JOIN canteens c ON c.canteen_id = ch.canteen_id " +
-        "WHERE c.site_id = ? ORDER BY ch.canteen_id, ch.service_type, ch.weekday, ch.slot_order"
+        "WHERE c.site_id = ? AND c.is_active = 1 AND c.menu_url IS NOT NULL AND TRIM(c.menu_url) <> '' " +
+        "ORDER BY ch.canteen_id, ch.service_type, ch.weekday, ch.slot_order"
     )
     .bind(siteId)
     .all();
@@ -835,7 +842,8 @@ async function loadFestePayload(db, siteId) {
     .prepare(
       "SELECT cl.canteen_id, cl.start_date, cl.end_date, cl.status, cl.note_it, cl.note_en " +
         "FROM closures cl JOIN canteens c ON c.canteen_id = cl.canteen_id " +
-        "WHERE c.site_id = ? ORDER BY cl.canteen_id, cl.start_date"
+        "WHERE c.site_id = ? AND c.is_active = 1 AND c.menu_url IS NOT NULL AND TRIM(c.menu_url) <> '' " +
+        "ORDER BY cl.canteen_id, cl.start_date"
     )
     .bind(siteId)
     .all();
@@ -1321,6 +1329,268 @@ async function publishInstagramFromPostsBranch(env, forceDateIso = null) {
 }
 
 // ============================================================================
+// SYNC ANAGRAFICA, ORARI E CHIUSURE DA dove-unipi-bot (ETag + Opzione A)
+// ============================================================================
+
+const SERVICE_CODE_LABELS = {
+  mensa: "Mensa",
+  pizzeria: "Pizzeria",
+  prendi_e_vai: "Prendi e vai",
+  vegetariani: "Vegetariani",
+  gluten_free: "Gluten-free",
+  bar: "Bar",
+};
+
+function formatServiceLabel(raw) {
+  const key = String(raw || "").trim().toLowerCase();
+  if (!key) return "";
+  if (SERVICE_CODE_LABELS[key]) return SERVICE_CODE_LABELS[key];
+  const spaced = key.replace(/_/g, " ");
+  return spaced.charAt(0).toUpperCase() + spaced.slice(1);
+}
+
+function mapOverrideToClosure(ov) {
+  if (!ov || !ov.start_date || !ov.end_date) return null;
+  if (ov.is_closed) {
+    return {
+      start_date: ov.start_date,
+      end_date: ov.end_date,
+      status: "closed",
+      note_it: ov.note_it || "",
+      note_en: ov.note_en || "",
+    };
+  }
+  const intervals = Array.isArray(ov.intervals)
+    ? ov.intervals.map((s) => String(s || "").trim()).filter((s) => s.includes("-"))
+    : [];
+  if (intervals.length === 0) {
+    return {
+      start_date: ov.start_date,
+      end_date: ov.end_date,
+      status: "closed",
+      note_it: ov.note_it || "",
+      note_en: ov.note_en || "",
+    };
+  }
+  let hasLunch = false;
+  let hasDinner = false;
+  for (const slot of intervals) {
+    const opensAt = slot.split("-", 1)[0];
+    const hour = parseInt(opensAt.split(":")[0], 10);
+    if (!Number.isFinite(hour)) continue;
+    if (hour < 16) hasLunch = true;
+    else hasDinner = true;
+  }
+  let status = null;
+  if (hasLunch && !hasDinner) status = "lunch_only";
+  else if (!hasLunch && hasDinner) status = "dinner_only";
+  else return null; // Entrambi pranzo e cena: non compatibile con lo stato legacy closures
+
+  const rangeLabel = intervals.join(", ");
+  return {
+    start_date: ov.start_date,
+    end_date: ov.end_date,
+    status,
+    note_it: ov.note_it || rangeLabel,
+    note_en: ov.note_en || rangeLabel,
+  };
+}
+
+/**
+ * Sincronizza mense UniPi (posizione, posti, servizi, orari e chiusure) da
+ * dove-unipi-worker preservando menu_url / tipo_menu_id / dsu_canteen_code / sort_order.
+ */
+export async function syncPlacesFromDove(env, force = false) {
+  const doveService = env.DOVE_SERVICE && typeof env.DOVE_SERVICE.fetch === "function" ? env.DOVE_SERVICE : null;
+  const baseUrl = doveService
+    ? "https://dove-unipi-worker.internal"
+    : String(env.DOVE_WORKER_URL || "").trim().replace(/\/+$/, "");
+  const apiKey = String(env.DOVE_MENSE_API_KEY || "").trim();
+  if (!baseUrl || !apiKey) {
+    return { ok: false, skipped: true, reason: "missing_dove_config" };
+  }
+
+  const db = env.DB;
+  const startedMs = Date.now();
+  const { dateIso: todayIso } = getRomeNowParts(new Date(startedMs));
+
+  const logRun = async (status, updatedCount, errorMessage = null) => {
+    const finishedMs = Date.now();
+    await db
+      .prepare(
+        "INSERT INTO scrape_runs " +
+          "(job_type, site_id, started_at_ms, finished_at_ms, duration_ms, days_checked, days_updated, dishes_seen, status, error_message) " +
+          "VALUES ('dove_sync', 'unipi', ?, ?, ?, 0, ?, 0, ?, ?)"
+      )
+      .bind(startedMs, finishedMs, finishedMs - startedMs, updatedCount, status, errorMessage)
+      .run()
+      .catch(() => {});
+  };
+
+  try {
+    const etagRow = force
+      ? null
+      : await db.prepare("SELECT value FROM dataset_meta WHERE key = 'dove_places_etag'").first();
+    const headers = { Authorization: `Bearer ${apiKey}` };
+    if (etagRow?.value) headers["If-None-Match"] = String(etagRow.value);
+
+    const reqUrl = `${baseUrl}/api/places?category=mensa&include=hours,overrides&from_date=${encodeURIComponent(todayIso)}`;
+    const resp = doveService
+      ? await doveService.fetch(new Request(reqUrl, { method: "GET", headers }))
+      : await fetch(reqUrl, { method: "GET", headers });
+
+    if (resp.status === 304) {
+      await logRun("success", 0, null);
+      return { ok: true, unchanged: true, etag: etagRow?.value || null };
+    }
+    if (!resp.ok) {
+      const msg = `dove-unipi-worker HTTP ${resp.status}`;
+      await logRun("error", 0, msg);
+      return { ok: false, error: msg };
+    }
+
+    const payload = await resp.json();
+    const places = payload && payload.ok && Array.isArray(payload.places) ? payload.places : null;
+    if (!places || places.length === 0) {
+      const msg = "Invalid or empty places payload from dove-unipi-worker";
+      await logRun("error", 0, msg);
+      return { ok: false, error: msg };
+    }
+
+    const nowMs = Date.now();
+    const stmts = [
+      db.prepare("INSERT OR REPLACE INTO sites (site_id, name, is_active) VALUES ('unipi', 'DSU Pisa', 1)"),
+    ];
+    let syncedCount = 0;
+
+    for (let idx = 0; idx < places.length; idx++) {
+      const pl = places[idx];
+      const canteenId = String(pl?.place_id || "").trim().toLowerCase();
+      const name = String(pl?.nome || "").trim();
+      if (!canteenId || !name) continue;
+      syncedCount++;
+
+      const shortName = name.replace(/^Mensa\s+/i, "").trim() || name;
+      const meta = pl.metadata && typeof pl.metadata === "object" ? pl.metadata : {};
+      const seats = Number.isFinite(Number(meta.seats)) ? Number(meta.seats) : null;
+      const servicesRaw = Array.isArray(meta.services) ? meta.services : [];
+      const services = servicesRaw.map(formatServiceLabel).filter(Boolean);
+      const lat = pl.lat === null || pl.lat === undefined ? null : Number(pl.lat);
+      const lon = pl.lon === null || pl.lon === undefined ? null : Number(pl.lon);
+
+      // Opzione A: ON CONFLICT aggiorna SOLO i campi anagrafici, preservando menu_url / tipo_menu_id / dsu_canteen_code / sort_order.
+      stmts.push(
+        db
+          .prepare(
+            "INSERT INTO canteens " +
+              "(canteen_id, site_id, name, short_name, lat, lon, seats, services_json, website_url, " +
+              "menu_url, tipo_menu_id, dsu_canteen_code, sort_order, is_active, updated_at_ms) " +
+              "VALUES (?, 'unipi', ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, 1, ?) " +
+              "ON CONFLICT(canteen_id) DO UPDATE SET " +
+              "name = excluded.name, short_name = excluded.short_name, lat = excluded.lat, lon = excluded.lon, " +
+              "seats = excluded.seats, services_json = excluded.services_json, website_url = excluded.website_url, " +
+              "is_active = 1, updated_at_ms = excluded.updated_at_ms"
+          )
+          .bind(
+            canteenId,
+            name,
+            shortName,
+            Number.isFinite(lat) ? lat : null,
+            Number.isFinite(lon) ? lon : null,
+            seats,
+            JSON.stringify(services),
+            pl.website_url || null,
+            100 + idx,
+            nowMs
+          )
+      );
+
+      // Orari settimanali (rimpiazzati atomicamente per mensa)
+      stmts.push(db.prepare("DELETE FROM canteen_hours WHERE canteen_id = ?").bind(canteenId));
+      const ohMap = pl.opening_hours && typeof pl.opening_hours === "object" ? pl.opening_hours : {};
+      for (const [svcType, svcData] of Object.entries(ohMap)) {
+        const weekly = svcData && typeof svcData.weekly === "object" ? svcData.weekly : {};
+        for (const [dayKey, slots] of Object.entries(weekly)) {
+          if (!/^[0-6]$/.test(dayKey) || !Array.isArray(slots)) continue;
+          const wd = parseInt(dayKey, 10);
+          let slotOrder = 0;
+          for (const slot of slots) {
+            const slotStr = String(slot || "").trim();
+            if (!slotStr.includes("-")) continue;
+            const [opensAt, closesAt] = slotStr.split("-", 2);
+            const hourOpen = parseInt(opensAt.split(":")[0], 10);
+            const mealSlot = svcType === "mensa" ? (hourOpen < 16 ? "lunch" : "dinner") : "all";
+            stmts.push(
+              db
+                .prepare(
+                  "INSERT OR REPLACE INTO canteen_hours " +
+                    "(canteen_id, service_type, weekday, slot_order, opens_at, closes_at, meal_slot) " +
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)"
+                )
+                .bind(canteenId, svcType, wd, slotOrder++, opensAt.trim(), closesAt.trim(), mealSlot)
+            );
+          }
+        }
+      }
+
+      // Chiusure / variazioni datate (solo '*' o 'mensa'; 'mensa' vince su '*' a parità di date)
+      stmts.push(db.prepare("DELETE FROM closures WHERE canteen_id = ?").bind(canteenId));
+      const overrides = Array.isArray(pl.schedule_overrides) ? pl.schedule_overrides : [];
+      const dedup = new Map();
+      for (const ov of overrides) {
+        const kind = String(ov?.schedule_kind || "*").trim();
+        if (kind !== "*" && kind !== "mensa") continue;
+        const mapped = mapOverrideToClosure(ov);
+        if (!mapped) continue;
+        const dKey = `${mapped.start_date}|${mapped.end_date}`;
+        const prev = dedup.get(dKey);
+        if (!prev || kind === "mensa") {
+          dedup.set(dKey, { ...mapped, kind });
+        }
+      }
+      for (const cl of dedup.values()) {
+        stmts.push(
+          db
+            .prepare(
+              "INSERT OR REPLACE INTO closures (canteen_id, start_date, end_date, status, note_it, note_en, updated_at_ms) " +
+                "VALUES (?, ?, ?, ?, ?, ?, ?)"
+            )
+            .bind(canteenId, cl.start_date, cl.end_date, cl.status, cl.note_it, cl.note_en, nowMs)
+        );
+      }
+    }
+
+    if (syncedCount === 0) {
+      const msg = "No valid mensa entries after filtering dove-unipi-worker payload";
+      await logRun("error", 0, msg);
+      return { ok: false, error: msg };
+    }
+
+    const newEtag = resp.headers.get("ETag") || resp.headers.get("etag") || "";
+    if (newEtag) {
+      stmts.push(
+        db
+          .prepare("INSERT OR REPLACE INTO dataset_meta (key, value, updated_at_ms) VALUES ('dove_places_etag', ?, ?)")
+          .bind(newEtag, nowMs)
+      );
+    }
+    stmts.push(
+      db
+        .prepare("INSERT OR REPLACE INTO dataset_meta (key, value, updated_at_ms) VALUES ('bootstrap_version', ?, ?)")
+        .bind(String(nowMs), nowMs)
+    );
+
+    await runBatchChunked(db, stmts);
+    await logRun("success", syncedCount, null);
+    return { ok: true, unchanged: false, synced: syncedCount, etag: newEtag || null };
+  } catch (err) {
+    const msg = String(err?.message || err).slice(0, 500);
+    await logRun("error", 0, msg);
+    return { ok: false, error: msg };
+  }
+}
+
+// ============================================================================
 // HTTP FETCH & CRON HANDLERS
 // ============================================================================
 
@@ -1443,7 +1713,14 @@ export default {
         const etag = `"${site}-${version}"`;
         const ifNoneMatch = (request.headers.get("If-None-Match") || "").replace(/^W\//i, "").trim();
         if (ifNoneMatch === etag) {
-          return new Response(null, { status: 304, headers: { ETag: etag } });
+          return new Response(null, {
+            status: 304,
+            headers: {
+              ETag: etag,
+              "X-Content-Type-Options": "nosniff",
+              "Referrer-Policy": "no-referrer",
+            },
+          });
         }
 
         const { dateIso: todayIso } = getRomeNowParts();
@@ -1579,6 +1856,13 @@ export default {
         return jsonResponse(result, result.ok ? 200 : 500);
       }
 
+      if (path === "/api/admin/sync-dove" && request.method === "POST") {
+        if (!isAuthorized(request, env)) return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+        const force = url.searchParams.get("force") === "1";
+        const result = await syncPlacesFromDove(env, force);
+        return jsonResponse(result, result.ok || result.skipped ? 200 : 502);
+      }
+
       if (path === "/api/admin/publish-ig" && request.method === "POST") {
         if (!isAuthorized(request, env)) return jsonResponse({ ok: false, error: "unauthorized" }, 401);
         const dateParam = url.searchParams.get("date") || null;
@@ -1610,6 +1894,11 @@ export default {
     }
 
     if (cron === "0 * * * *" || !cron) {
+      if (hour % 6 === 0) {
+        ctx.waitUntil(
+          syncPlacesFromDove(env).catch((e) => console.error("Sync dove-unipi-bot fallito:", e))
+        );
+      }
       if (hour === 1) {
         ctx.waitUntil(
           triggerGithubWorkflow(env, "generate_images.yml", { date: dateIso }).catch((e) =>

@@ -101,7 +101,7 @@ BOT_RENDER_URL = os.environ.get("BOT_RENDER_URL", "").strip()
 KEEPALIVE_INTERVAL_SECONDS = int(os.environ.get("KEEPALIVE_INTERVAL_SECONDS", "600"))
 USE_WEBHOOK = os.environ.get("USE_WEBHOOK", "0").strip().lower() in ("1", "true", "yes")
 
-# --- Cloudflare Worker (backend D1 multi-sito: unipi / unifi) ---
+# --- Cloudflare Worker (backend D1 UniPi; anagrafica/orari da dove-unipi-bot) ---
 SITE_ID = os.environ.get("SITE_ID", "unipi").strip().lower()
 CLOUDFLARE_WORKER_URL = os.environ.get("CLOUDFLARE_WORKER_URL", "").rstrip("/")
 ENABLE_WORKER_API = bool(CLOUDFLARE_WORKER_URL) and os.environ.get("ENABLE_WORKER_API", "1").strip().lower() not in (
@@ -590,10 +590,19 @@ async def refresh_data_from_worker(force: bool = False, bypass_ttl: bool = False
             MENU = payload["menu"]
             _index_menu_dish_ids(MENU)
         if isinstance(payload.get("canteens"), list):
-            CANTEENS_FULL = payload["canteens"]
-            CANTEENS = {c["id"]: c["name"] for c in CANTEENS_FULL if isinstance(c, dict) and c.get("id")}
+            # Mostra nel bot SOLO le mense che hanno un menù online
+            CANTEENS_FULL = [
+                c
+                for c in payload["canteens"]
+                if isinstance(c, dict) and c.get("id") and str(c.get("today_menu_url") or "").strip()
+            ]
+            CANTEENS = {c["id"]: c["name"] for c in CANTEENS_FULL}
         if isinstance(payload.get("feste"), dict):
-            FESTE = payload["feste"]
+            FESTE = {
+                cid: entries
+                for cid, entries in payload["feste"].items()
+                if cid in CANTEENS
+            }
         if isinstance(payload.get("rates"), list):
             RATES = payload["rates"]
         if etag:

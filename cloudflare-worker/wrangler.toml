@@ -26,6 +26,16 @@ GITHUB_REPO = "mense-unipi-bot"
 GITHUB_CODE_BRANCH = "main"
 GITHUB_POSTS_BRANCH = "posts"
 DSU_BASE_URL = "https://canteen.dsutoscana.cloud"
+DOVE_WORKER_URL = "https://dove-unipi-worker.unipi-lamappa.workers.dev"
 IG_CANTEEN_ID = "martiri"
 MAX_EMPTY_WEEKS = "4"
 ALLOWED_WEB_ORIGIN = "https://unipi.lamappa.org"
+
+# Service Binding interno verso dove-unipi-worker (chiamata diretta dentro Cloudflare, zero internet pubblico)
+[[services]]
+binding = "DOVE_SERVICE"
+service = "dove-unipi-worker"
+
+# Secrets (wrangler secret put):
+#   BOT_SECRET         -> chiave condivisa con bot.py e /api/admin/*
+#   DOVE_MENSE_API_KEY -> chiave read-only (stesso valore di MENSE_API_KEY su dove-unipi-worker)
