@@ -63,7 +63,6 @@
 │   ├── canteens.json         <- dati delle mense (orari, servizi, coordinate)
 │   ├── combinations.json     <- combinazioni di piatti (es. menu fisso)
 │   ├── cookies.txt           <- sessione per lo scraping
-│   ├── feste.json            <- calendario festività, chiusure e aperture speciali
 │   ├── menu.json             <- menù da oggi in poi (snapshot corrente)
 │   ├── menu_today.json       <- snapshot del solo menù di oggi
 │   ├── menu_history.json     <- storico menù passati (append-only)
@@ -116,7 +115,7 @@ graph LR
   B -->|caption/testi| J
 
   E["data/canteens.json"] -->|Dati statici mense| F["bot.py"]
-  FE["data/feste.json"] -->|Festività e chiusure| F
+  FE["dove-unipi-db (place_schedule_overrides)"] -->|Festività e chiusure| F
   B --> F
   D --> F
   K --> F
@@ -298,7 +297,7 @@ Per far sì che l'esecuzione di questi workflow sia precisa e rispetti l'orario 
     <tr>
       <td><strong>Festività e Chiusure</strong></td>
       <td>DSU Toscana — comunicazioni ufficiali</td>
-      <td>Periodi di chiusura ordinaria/straordinaria in <code>data/feste.json</code></td>
+      <td>Periodi di chiusura ordinaria/straordinaria sincronizzati da <code>dove-unipi-bot</code> (<code>place_schedule_overrides</code>)</td>
     </tr>
   </tbody>
 </table>
