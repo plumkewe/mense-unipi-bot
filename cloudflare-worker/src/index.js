@@ -1212,6 +1212,18 @@ async function buildInstagramCaptionFromDb(db, dateIso, canteenId, hasPranzo, ha
   return lines.join("\n").slice(0, 2200);
 }
 
+export async function getCanteenClosureStatus(db, canteenId, dateIso) {
+  if (!db || !canteenId || !dateIso) return "normal";
+  const row = await db
+    .prepare(
+      "SELECT status FROM closures WHERE canteen_id = ? AND start_date <= ? AND end_date >= ? " +
+        "ORDER BY CASE WHEN status = 'closed' THEN 0 ELSE 1 END, start_date DESC LIMIT 1"
+    )
+    .bind(canteenId, dateIso, dateIso)
+    .first();
+  return row?.status ? String(row.status).toLowerCase() : "normal";
+}
+
 async function publishInstagramFromPostsBranch(env, forceDateIso = null) {
   if (!env.IG_ACCESS_TOKEN || !env.IG_USER_ID) {
     return { ok: false, skipped: true, reason: "IG_ACCESS_TOKEN / IG_USER_ID non configurati" };
@@ -1219,6 +1231,10 @@ async function publishInstagramFromPostsBranch(env, forceDateIso = null) {
   const db = env.DB;
   const dateIso = forceDateIso || getRomeNowParts().dateIso;
   const canteenId = env.IG_CANTEEN_ID || "martiri";
+  const closureStatus = await getCanteenClosureStatus(db, canteenId, dateIso);
+  if (closureStatus === "closed") {
+    return { ok: true, skipped: true, reason: "canteen_closed", date: dateIso, canteen_id: canteenId };
+  }
   const existing = await db
     .prepare("SELECT status, ig_media_id FROM published_posts WHERE date_iso = ? AND canteen_id = ?")
     .bind(dateIso, canteenId)
@@ -1233,7 +1249,9 @@ async function publishInstagramFromPostsBranch(env, forceDateIso = null) {
   const dateCompact = dateIso.replace(/-/g, "");
   const pranzoUrl = `https://raw.githubusercontent.com/${owner}/${repo}/${postsBranch}/${dateCompact}_pranzo_${canteenId}.jpg`;
   const cenaUrl = `https://raw.githubusercontent.com/${owner}/${repo}/${postsBranch}/${dateCompact}_cena_${canteenId}.jpg`;
-  const candidateUrls = [pranzoUrl, cenaUrl];
+  const candidateUrls = [];
+  if (closureStatus !== "dinner_only") candidateUrls.push(pranzoUrl);
+  if (closureStatus !== "lunch_only") candidateUrls.push(cenaUrl);
 
   const validUrls = [];
   for (const url of candidateUrls) {
@@ -1900,10 +1918,16 @@ export default {
         );
       }
       if (hour === 1) {
+        const canteenId = env.IG_CANTEEN_ID || "martiri";
         ctx.waitUntil(
-          triggerGithubWorkflow(env, "generate_images.yml", { date: dateIso }).catch((e) =>
-            console.error("Trigger generate_images fallito:", e)
-          )
+          (async () => {
+            const closureStatus = await getCanteenClosureStatus(env.DB, canteenId, dateIso);
+            if (closureStatus === "closed") {
+              console.log(`Skip generate_images.yml: ${canteenId} chiusa/in festa il ${dateIso}`);
+              return;
+            }
+            await triggerGithubWorkflow(env, "generate_images.yml", { date: dateIso });
+          })().catch((e) => console.error("Trigger generate_images fallito:", e))
         );
       } else if (hour >= 9 && hour < 22) {
         ctx.waitUntil(

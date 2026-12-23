@@ -20,9 +20,6 @@ SHARED_FONTS_BASE_URL = os.environ.get(
 ).rstrip("/")
 SHARED_FONTS_CACHE_DIR = Path(tempfile.gettempdir()) / "xunipibot-fonts"
 
-DATA_DIR = REPO_ROOT / "data"
-MENU_PATH = DATA_DIR / "menu.json"
-CANTEENS_PATH = DATA_DIR / "canteens.json"
 DEFAULT_OUTPUT_DIR = REPO_ROOT / "assets" / "posts"
 DEFAULT_WORKER_BOOTSTRAP_URL = os.environ.get(
     "WORKER_BOOTSTRAP_URL",
@@ -46,15 +43,8 @@ def slugify(value: str) -> str:
     return cleaned.strip("_")
 
 
-def load_json(path: Path):
-    if not path.exists():
-        raise FileNotFoundError(f"File non trovato: {path}")
-    with path.open("r", encoding="utf-8") as file:
-        return json.load(file)
-
-
-def fetch_bootstrap_from_worker(api_url: str, bot_secret: str) -> tuple[dict, list]:
-    """Scarica menu e mense direttamente dall'API del Cloudflare Worker (nessun file JSON intermedio)."""
+def fetch_bootstrap_from_worker(api_url: str, bot_secret: str) -> tuple[dict, list, dict]:
+    """Scarica menu, mense e chiusure (feste) direttamente dall'API del Cloudflare Worker."""
     req = urllib.request.Request(
         api_url,
         headers={
@@ -69,15 +59,45 @@ def fetch_bootstrap_from_worker(api_url: str, bot_secret: str) -> tuple[dict, li
         raise RuntimeError(f"Risposta Worker non valida: {data}")
     menu_data = data.get("menu") or {}
     canteens = data.get("canteens") or []
+    feste_data = data.get("feste") if isinstance(data.get("feste"), dict) else {}
     if not isinstance(menu_data, dict) or not isinstance(canteens, list):
         raise RuntimeError("Formato payload /api/bootstrap inatteso.")
-    return menu_data, canteens
+    return menu_data, canteens, feste_data
+
+
+def get_canteen_closure_status(feste_data: dict, canteen_id: str, date_iso: str) -> str:
+    """Restituisce 'closed', 'lunch_only', 'dinner_only' oppure 'normal' per la mensa nella data."""
+    if not isinstance(feste_data, dict):
+        return "normal"
+    try:
+        target_dt = dt.date.fromisoformat(date_iso)
+    except (TypeError, ValueError):
+        return "normal"
+    periods = feste_data.get(canteen_id, [])
+    if not isinstance(periods, list):
+        return "normal"
+    matched_status = "normal"
+    for period in periods:
+        if not isinstance(period, dict):
+            continue
+        try:
+            start_dt = dt.date.fromisoformat(str(period.get("start_date", "")))
+            end_dt = dt.date.fromisoformat(str(period.get("end_date", "")))
+        except ValueError:
+            continue
+        if start_dt <= target_dt <= end_dt:
+            status = str(period.get("status") or "normal").strip().lower()
+            if status == "closed":
+                return "closed"
+            if status in ("lunch_only", "dinner_only"):
+                matched_status = status
+    return matched_status
 
 
 def pick_target_date(menu_data: dict, requested_date: str | None, use_latest: bool) -> str:
     if requested_date:
         if requested_date not in menu_data:
-            raise ValueError(f"Data {requested_date} non presente in menu.json")
+            raise ValueError(f"Data {requested_date} non presente nel menu restituito dall'API.")
         return requested_date
 
     today = dt.date.today().isoformat()
@@ -1071,9 +1091,7 @@ def parse_args():
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR,
                         help="Directory di output (default: assets/posts).")
     parser.add_argument("--api-url", type=str, default=DEFAULT_WORKER_BOOTSTRAP_URL,
-                        help="URL /api/bootstrap del Cloudflare Worker (usato se --data-dir non è specificato).")
-    parser.add_argument("--data-dir", type=Path, default=None,
-                        help="Opzionale: directory locale contenente menu.json e canteens.json.")
+                        help="URL /api/bootstrap del Cloudflare Worker.")
     parser.add_argument("--canteen", type=str, default=None,
                         help="ID o nome di una mensa specifica da generare (es. martiri). Se non fornito, genera per tutte.")
     return parser.parse_args()
@@ -1081,14 +1099,10 @@ def parse_args():
 
 def main():
     args = parse_args()
-    if args.data_dir is not None:
-        menu_data = load_json(args.data_dir / "menu.json")
-        canteens = load_json(args.data_dir / "canteens.json")
-    else:
-        bot_secret = (os.environ.get("BOT_SECRET") or "").strip()
-        if not bot_secret:
-            raise RuntimeError("BOT_SECRET non impostato nell'ambiente per chiamare l'API del Worker.")
-        menu_data, canteens = fetch_bootstrap_from_worker(args.api_url, bot_secret)
+    bot_secret = (os.environ.get("BOT_SECRET") or "").strip()
+    if not bot_secret:
+        raise RuntimeError("BOT_SECRET non impostato nell'ambiente per chiamare l'API del Worker.")
+    menu_data, canteens, feste_data = fetch_bootstrap_from_worker(args.api_url, bot_secret)
 
     if args.canteen:
         filtered = [c for c in canteens if slugify(c.get("name", "")) == slugify(args.canteen) or c.get("id") == args.canteen]
@@ -1096,6 +1110,24 @@ def main():
             print(f"Attenzione: nessuna mensa trovata per '{args.canteen}'.")
             return
         canteens = filtered
+
+    # Controlla prima le chiusure/festività sulla data richiesta (o di oggi) per evitare
+    # errori quando la data di chiusura non è presente in menu_data.
+    candidate_date = args.date or (None if args.latest else dt.date.today().isoformat())
+    if candidate_date:
+        open_canteens = []
+        for canteen in canteens:
+            canteen_name = canteen.get("name", "Mensa")
+            canteen_id = canteen.get("id", slugify(canteen_name))
+            closure_status = get_canteen_closure_status(feste_data, canteen_id, candidate_date)
+            if closure_status == "closed":
+                print(f"Skip {canteen_name} ({candidate_date}): mensa chiusa/in festa.")
+                continue
+            open_canteens.append(canteen)
+        if not open_canteens:
+            print(f"Tutte le mense selezionate sono chiuse/in festa il {candidate_date}. Skip generazione immagini.")
+            return
+        canteens = open_canteens
 
     target_date = pick_target_date(menu_data, args.date, args.latest)
     day_menu    = menu_data.get(target_date, {})
@@ -1105,21 +1137,33 @@ def main():
     for canteen in canteens:
         canteen_name = canteen.get("name", "Mensa")
         canteen_id   = canteen.get("id", slugify(canteen_name))
-        
+
+        closure_status = get_canteen_closure_status(feste_data, canteen_id, target_date)
+        if closure_status == "closed":
+            print(f"Skip {canteen_name} ({target_date}): mensa chiusa/in festa.")
+            continue
+
         # Color is consistent for the canteen on a specific day
         bg_seed = f"{date_tag}_{canteen_id}"
         base_color = _random_light_color(target_date, canteen_id)
-        
+
         canteen_menu = collect_canteen_menu(day_menu, canteen_name)
 
         for meal in MEAL_ORDER:
+            if closure_status == "lunch_only" and meal == "Cena":
+                print(f"Skip {canteen_name} {meal} ({target_date}): apertura solo pranzo.")
+                continue
+            if closure_status == "dinner_only" and meal == "Pranzo":
+                print(f"Skip {canteen_name} {meal} ({target_date}): apertura solo cena.")
+                continue
+
             meal_menu = canteen_menu.get(meal, {})
             # Skip if there are no dishes for this meal
             if not any(meal_menu.values()):
                 continue
 
             accent_color = base_color
-            
+
 
             filename    = f"{date_tag}_{meal.lower()}_{canteen_id}.jpg"
             output_path = args.output_dir / filename
@@ -1128,6 +1172,8 @@ def main():
             generated.append(output_path)
 
     print(f"Data usata: {target_date}")
+    if not generated:
+        print("Nessuna immagine generata (menu vuoto o mensa chiusa).")
     for path in generated:
         print(f"Generata: {path}")
 
