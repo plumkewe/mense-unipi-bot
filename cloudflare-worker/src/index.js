@@ -932,10 +932,10 @@ async function loadCanteensPayload(db, siteId = "unipi", lang = DEFAULT_LANG) {
 }
 
 async function loadFestePayload(db, siteId, lang = DEFAULT_LANG) {
-  const [{ results }, trMap] = await Promise.all([
+  const [{ results }, trMap, trEnMap] = await Promise.all([
     db
       .prepare(
-        "SELECT cl.canteen_id, cl.start_date, cl.end_date, cl.status, cl.note_it, cl.note_en " +
+        "SELECT cl.canteen_id, cl.start_date, cl.end_date, cl.status, cl.note_it " +
           "FROM closures cl JOIN canteens c ON c.canteen_id = cl.canteen_id " +
           "WHERE c.site_id = ? AND c.is_active = 1 AND c.menu_url IS NOT NULL AND TRIM(c.menu_url) <> '' " +
           "ORDER BY cl.canteen_id, cl.start_date"
@@ -943,21 +943,23 @@ async function loadFestePayload(db, siteId, lang = DEFAULT_LANG) {
       .bind(siteId)
       .all(),
     loadTranslationsMap(db, lang, ["closure"]),
+    loadTranslationsMap(db, "en", ["closure"]),
   ]);
   const out = {};
   for (const r of results || []) {
     if (!out[r.canteen_id]) out[r.canteen_id] = [];
     const clKey = `${r.canteen_id}:${r.start_date}:${r.end_date}`;
+    const noteEn = trValue(trEnMap, "closure", clKey, "note", "");
     const note = lang === BASE_DB_LANG
       ? (r.note_it || "")
-      : trValue(trMap, "closure", clKey, "note", r.note_en || r.note_it || "");
+      : trValue(trMap, "closure", clKey, "note", noteEn || r.note_it || "");
     out[r.canteen_id].push({
       start_date: r.start_date,
       end_date: r.end_date,
       status: r.status,
       note,
       note_it: r.note_it || "",
-      note_en: r.note_en || "",
+      note_en: noteEn,
     });
   }
   return out;
@@ -1005,14 +1007,14 @@ async function loadMenuPayload(db, siteId, fromDate, toDate = null, dsuBaseUrl =
 async function loadRatesPayload(db, lang = DEFAULT_LANG) {
   const [{ results: rateRows }, { results: comboRows }, trMap] = await Promise.all([
     db.prepare("SELECT * FROM rates ORDER BY sort_order, rate_id").all(),
-    db.prepare("SELECT combo_key, description_it, description_en FROM meal_combinations").all(),
+    db.prepare("SELECT combo_key, description_it FROM meal_combinations").all(),
     loadTranslationsMap(db, lang, ["rate", "meal_combination"]),
   ]);
   const rates = (rateRows || []).map((r) => {
     const rateKey = buildRateTranslationKey(r);
     const label = lang === BASE_DB_LANG
       ? r.label_it
-      : trValue(trMap, "rate", rateKey, "label", r.label_en || r.label_it);
+      : trValue(trMap, "rate", rateKey, "label", r.label_it);
     return {
       rate_key: rateKey,
       min_isee: r.min_isee,
@@ -1030,7 +1032,7 @@ async function loadRatesPayload(db, lang = DEFAULT_LANG) {
   for (const c of comboRows || []) {
     combinations[c.combo_key] = lang === BASE_DB_LANG
       ? c.description_it
-      : trValue(trMap, "meal_combination", c.combo_key, "description", c.description_en || c.description_it);
+      : trValue(trMap, "meal_combination", c.combo_key, "description", c.description_it);
   }
   return { rates, combinations };
 }
@@ -1671,10 +1673,10 @@ export async function syncPlacesFromDove(env, force = false) {
         stmts.push(
           db
             .prepare(
-              "INSERT OR REPLACE INTO closures (canteen_id, start_date, end_date, status, note_it, note_en, updated_at_ms) " +
-                "VALUES (?, ?, ?, ?, ?, ?, ?)"
+              "INSERT OR REPLACE INTO closures (canteen_id, start_date, end_date, status, note_it, updated_at_ms) " +
+                "VALUES (?, ?, ?, ?, ?, ?)"
             )
-            .bind(canteenId, cl.start_date, cl.end_date, cl.status, cl.note_it, cl.note_en, nowMs)
+            .bind(canteenId, cl.start_date, cl.end_date, cl.status, cl.note_it, nowMs)
         );
         if (cl.note_en && String(cl.note_en).trim()) {
           const clKey = `${canteenId}:${cl.start_date}:${cl.end_date}`;
