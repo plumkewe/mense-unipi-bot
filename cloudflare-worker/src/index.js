@@ -29,7 +29,9 @@
  */
 
 const SUPPORTED_LANGS = new Set(["it", "en"]);
-const DEFAULT_LANG = "it";
+const DEFAULT_LANG = "en";
+const BASE_DB_LANG = "it";
+const GROUP_LANG = "it";
 const NON_IT_FALLBACK_LANG = "en";
 const COURSE_ORDER = {
   Salati: 1,
@@ -99,6 +101,96 @@ function jsonResponse(data, status = 200, extraHeaders = {}) {
       ...extraHeaders,
     },
   });
+}
+
+function normalizeRequestedLang(raw) {
+  if (!raw) return DEFAULT_LANG;
+  const code = String(raw).replace(/_/g, "-").split("-")[0].trim().toLowerCase();
+  if (!code || !/^[a-z]{2,3}$/.test(code)) return DEFAULT_LANG;
+  return code;
+}
+
+function buildRateTranslationKey(r) {
+  if (r.is_scholarship || r.scholarship) return "scholarship";
+  const lo = r.min_isee === null || r.min_isee === undefined ? "0" : String(r.min_isee);
+  const hi = r.max_isee === null || r.max_isee === undefined ? "inf" : String(r.max_isee);
+  return `isee:${lo}:${hi}`;
+}
+
+function buildPassTranslationKey(p) {
+  const base = p.base_rate === null || p.base_rate === undefined ? "na" : String(p.base_rate);
+  const lo = p.min_isee === null || p.min_isee === undefined ? "na" : String(p.min_isee);
+  const hi = p.max_isee === null || p.max_isee === undefined ? "inf" : String(p.max_isee);
+  return `${p.pass_type}:${p.meals_count}:${base}:${lo}:${hi}`;
+}
+
+function parseJsonSafe(raw, fallback) {
+  if (!raw || typeof raw !== "string") return fallback;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+async function loadTranslationsMap(db, lang, entityTypes) {
+  const map = new Map();
+  if (!lang || lang === BASE_DB_LANG || !Array.isArray(entityTypes) || entityTypes.length === 0) {
+    return map;
+  }
+  const langs = lang === "en" ? ["en"] : [lang, "en"];
+  const etPh = entityTypes.map(() => "?").join(", ");
+  const lgPh = langs.map(() => "?").join(", ");
+  try {
+    const { results } = await db
+      .prepare(
+        `SELECT entity_type, entity_id, field, lang, value_type, value
+         FROM translations
+         WHERE entity_type IN (${etPh}) AND lang IN (${lgPh})`
+      )
+      .bind(...entityTypes, ...langs)
+      .all();
+    for (const row of results || []) {
+      const k = `${row.entity_type}|${row.entity_id}|${row.field}`;
+      const existing = map.get(k);
+      if (!existing || (row.lang === lang && existing.lang !== lang)) {
+        map.set(k, {
+          lang: row.lang,
+          value: row.value_type === "json" ? parseJsonSafe(row.value, null) : row.value,
+        });
+      }
+    }
+  } catch {
+    // Fallback silenzioso al testo base 'it' se la tabella non fosse ancora presente
+  }
+  return map;
+}
+
+async function loadCompactTranslationsBundle(db) {
+  const bundle = {};
+  try {
+    const { results } = await db
+      .prepare(
+        "SELECT entity_type, entity_id, field, lang, value_type, value FROM translations ORDER BY lang, entity_type, entity_id"
+      )
+      .all();
+    for (const row of results || []) {
+      if (!bundle[row.lang]) bundle[row.lang] = {};
+      const key = `${row.entity_type}|${row.entity_id}|${row.field}`;
+      bundle[row.lang][key] = row.value_type === "json" ? parseJsonSafe(row.value, null) : row.value;
+    }
+  } catch {
+    // Compatibile con DB pre-migrazione
+  }
+  return bundle;
+}
+
+function trValue(trMap, entityType, entityId, field, fallback) {
+  const hit = trMap.get(`${entityType}|${entityId}|${field}`);
+  if (hit && hit.value !== null && hit.value !== undefined && hit.value !== "") {
+    return hit.value;
+  }
+  return fallback;
 }
 
 function normalizeLang(candidate) {
@@ -795,25 +887,27 @@ async function runMenuScrape(env, targetSite = null, targetCanteenId = null) {
 // QUERY BUILDER PER API (BOOTSTRAP, MENU, DISH, CANTEENS, RATES, SHORTCUTS)
 // ============================================================================
 
-async function loadCanteensPayload(db, siteId) {
-  const { results: cRows } = await db
-    .prepare(
-      "SELECT canteen_id, site_id, name, short_name, lat, lon, seats, services_json, website_url, menu_url " +
-        "FROM canteens WHERE is_active = 1 AND site_id = ? AND menu_url IS NOT NULL AND TRIM(menu_url) <> '' " +
-        "ORDER BY sort_order"
-    )
-    .bind(siteId)
-    .all();
-
-  const { results: hRows } = await db
-    .prepare(
-      "SELECT ch.canteen_id, ch.service_type, ch.weekday, ch.opens_at, ch.closes_at " +
-        "FROM canteen_hours ch JOIN canteens c ON c.canteen_id = ch.canteen_id " +
-        "WHERE c.site_id = ? AND c.is_active = 1 AND c.menu_url IS NOT NULL AND TRIM(c.menu_url) <> '' " +
-        "ORDER BY ch.canteen_id, ch.service_type, ch.weekday, ch.slot_order"
-    )
-    .bind(siteId)
-    .all();
+async function loadCanteensPayload(db, siteId = "unipi", lang = DEFAULT_LANG) {
+  const [{ results: cRows }, { results: hRows }, trMap] = await Promise.all([
+    db
+      .prepare(
+        "SELECT canteen_id, site_id, name, short_name, lat, lon, seats, services_json, website_url, menu_url " +
+          "FROM canteens WHERE is_active = 1 AND site_id = ? AND menu_url IS NOT NULL AND TRIM(menu_url) <> '' " +
+          "ORDER BY sort_order"
+      )
+      .bind(siteId)
+      .all(),
+    db
+      .prepare(
+        "SELECT ch.canteen_id, ch.service_type, ch.weekday, ch.opens_at, ch.closes_at " +
+          "FROM canteen_hours ch JOIN canteens c ON c.canteen_id = ch.canteen_id " +
+          "WHERE c.site_id = ? AND c.is_active = 1 AND c.menu_url IS NOT NULL AND TRIM(c.menu_url) <> '' " +
+          "ORDER BY ch.canteen_id, ch.service_type, ch.weekday, ch.slot_order"
+      )
+      .bind(siteId)
+      .all(),
+    loadTranslationsMap(db, lang, ["canteen"]),
+  ]);
 
   const hoursByCanteen = new Map();
   for (const h of hRows || []) {
@@ -827,7 +921,7 @@ async function loadCanteensPayload(db, siteId) {
 
   return (cRows || []).map((c) => ({
     id: c.canteen_id,
-    name: c.name,
+    name: lang === BASE_DB_LANG ? c.name : trValue(trMap, "canteen", c.canteen_id, "name", c.name),
     coordinates: { lat: c.lat, lon: c.lon },
     seats: c.seats,
     services: JSON.parse(c.services_json || "[]"),
@@ -837,23 +931,31 @@ async function loadCanteensPayload(db, siteId) {
   }));
 }
 
-async function loadFestePayload(db, siteId) {
-  const { results } = await db
-    .prepare(
-      "SELECT cl.canteen_id, cl.start_date, cl.end_date, cl.status, cl.note_it, cl.note_en " +
-        "FROM closures cl JOIN canteens c ON c.canteen_id = cl.canteen_id " +
-        "WHERE c.site_id = ? AND c.is_active = 1 AND c.menu_url IS NOT NULL AND TRIM(c.menu_url) <> '' " +
-        "ORDER BY cl.canteen_id, cl.start_date"
-    )
-    .bind(siteId)
-    .all();
+async function loadFestePayload(db, siteId, lang = DEFAULT_LANG) {
+  const [{ results }, trMap] = await Promise.all([
+    db
+      .prepare(
+        "SELECT cl.canteen_id, cl.start_date, cl.end_date, cl.status, cl.note_it, cl.note_en " +
+          "FROM closures cl JOIN canteens c ON c.canteen_id = cl.canteen_id " +
+          "WHERE c.site_id = ? AND c.is_active = 1 AND c.menu_url IS NOT NULL AND TRIM(c.menu_url) <> '' " +
+          "ORDER BY cl.canteen_id, cl.start_date"
+      )
+      .bind(siteId)
+      .all(),
+    loadTranslationsMap(db, lang, ["closure"]),
+  ]);
   const out = {};
   for (const r of results || []) {
     if (!out[r.canteen_id]) out[r.canteen_id] = [];
+    const clKey = `${r.canteen_id}:${r.start_date}:${r.end_date}`;
+    const note = lang === BASE_DB_LANG
+      ? (r.note_it || "")
+      : trValue(trMap, "closure", clKey, "note", r.note_en || r.note_it || "");
     out[r.canteen_id].push({
       start_date: r.start_date,
       end_date: r.end_date,
       status: r.status,
+      note,
       note_it: r.note_it || "",
       note_en: r.note_en || "",
     });
@@ -900,25 +1002,36 @@ async function loadMenuPayload(db, siteId, fromDate, toDate = null, dsuBaseUrl =
   return menu;
 }
 
-async function loadRatesPayload(db) {
-  const { results: rateRows } = await db
-    .prepare("SELECT * FROM rates ORDER BY sort_order, rate_id")
-    .all();
-  const { results: comboRows } = await db
-    .prepare("SELECT combo_key, description_it, description_en FROM meal_combinations")
-    .all();
-  const rates = (rateRows || []).map((r) => ({
-    min_isee: r.min_isee,
-    max_isee: r.max_isee,
-    scholarship: Boolean(r.is_scholarship),
-    pasto_completo: r.pasto_completo,
-    pasto_ridotto_a: r.pasto_ridotto_a,
-    pasto_ridotto_b: r.pasto_ridotto_b,
-    pasto_ridotto_c: r.pasto_ridotto_c,
-    original_label: r.label_it,
-  }));
+async function loadRatesPayload(db, lang = DEFAULT_LANG) {
+  const [{ results: rateRows }, { results: comboRows }, trMap] = await Promise.all([
+    db.prepare("SELECT * FROM rates ORDER BY sort_order, rate_id").all(),
+    db.prepare("SELECT combo_key, description_it, description_en FROM meal_combinations").all(),
+    loadTranslationsMap(db, lang, ["rate", "meal_combination"]),
+  ]);
+  const rates = (rateRows || []).map((r) => {
+    const rateKey = buildRateTranslationKey(r);
+    const label = lang === BASE_DB_LANG
+      ? r.label_it
+      : trValue(trMap, "rate", rateKey, "label", r.label_en || r.label_it);
+    return {
+      rate_key: rateKey,
+      min_isee: r.min_isee,
+      max_isee: r.max_isee,
+      scholarship: Boolean(r.is_scholarship),
+      pasto_completo: r.pasto_completo,
+      pasto_ridotto_a: r.pasto_ridotto_a,
+      pasto_ridotto_b: r.pasto_ridotto_b,
+      pasto_ridotto_c: r.pasto_ridotto_c,
+      label,
+      original_label: label,
+    };
+  });
   const combinations = {};
-  for (const c of comboRows || []) combinations[c.combo_key] = c.description_it;
+  for (const c of comboRows || []) {
+    combinations[c.combo_key] = lang === BASE_DB_LANG
+      ? c.description_it
+      : trValue(trMap, "meal_combination", c.combo_key, "description", c.description_en || c.description_it);
+  }
   return { rates, combinations };
 }
 
@@ -943,10 +1056,9 @@ async function loadIngredientsPayload(db, menu) {
     return { ingredients_catalog: {}, recipe_ingredients: {} };
   }
 
-  const [{ results: compRows }, { results: ingRows }, { results: i18nRows }] = await Promise.all([
+  const [{ results: compRows }, { results: ingRows }] = await Promise.all([
     db.prepare("SELECT recipe_code, component_type, sub_recipe_code, ingredient_code FROM recipe_components").all(),
     db.prepare("SELECT ingredient_code, display_name_it, has_allergen, has_datasheet FROM ingredients").all(),
-    db.prepare("SELECT ingredient_code, display_name FROM ingredient_i18n WHERE lang = 'en'").all(),
   ]);
 
   const byRecipe = new Map();
@@ -957,20 +1069,14 @@ async function loadIngredientsPayload(db, menu) {
     byRecipe.get(code).push(rc);
   }
 
-  const enByCode = new Map();
-  for (const row of i18nRows || []) {
-    if (row.ingredient_code && row.display_name) {
-      enByCode.set(String(row.ingredient_code), String(row.display_name));
-    }
-  }
-
   const ingByCode = new Map();
   for (const ing of ingRows || []) {
     if (!ing.ingredient_code) continue;
     const code = String(ing.ingredient_code);
+    const label = String(ing.display_name_it || code);
     ingByCode.set(code, {
-      it: String(ing.display_name_it || code),
-      en: enByCode.get(code) || String(ing.display_name_it || code),
+      it: label,
+      en: label,
       a: ing.has_allergen ? 1 : 0,
       d: ing.has_datasheet ? 1 : 0,
     });
@@ -1054,15 +1160,8 @@ async function handleDishLookup(db, identifier, lang) {
   }
 
   const recipeCode = recipe ? recipe.recipe_code : null;
-  let translatedName = null;
   let ingredients = [];
   if (recipeCode) {
-    const tr = await db
-      .prepare("SELECT name, description FROM recipe_i18n WHERE recipe_code = ? AND lang = ?")
-      .bind(recipeCode, lang)
-      .first();
-    if (tr) translatedName = tr.name;
-
     const { results: ingRows } = await db
       .prepare(
         `WITH RECURSIVE tree(code, depth) AS (
@@ -1073,40 +1172,34 @@ async function handleDishLookup(db, identifier, lang) {
            JOIN recipe_components rc ON rc.recipe_code = t.code
            WHERE rc.component_type = 'sub_recipe' AND t.depth < 4
          )
-         SELECT DISTINCT i.ingredient_code, i.display_name_it, ii.display_name AS display_name_loc,
+         SELECT DISTINCT i.ingredient_code, i.display_name_it,
                          i.has_allergen, i.has_datasheet, i.allergen_tags_json
          FROM tree t
          JOIN recipe_components rc ON rc.recipe_code = t.code AND rc.component_type = 'ingredient'
          JOIN ingredients i ON i.ingredient_code = rc.ingredient_code
-         LEFT JOIN ingredient_i18n ii ON ii.ingredient_code = i.ingredient_code AND ii.lang = ?
          ORDER BY i.display_name_it`
       )
-      .bind(recipeCode, lang)
+      .bind(recipeCode)
       .all();
 
     ingredients = (ingRows || []).map((i) => ({
       code: i.ingredient_code,
-      name: (lang !== "it" && i.display_name_loc) ? i.display_name_loc : i.display_name_it,
+      name: i.display_name_it,
       has_allergen: Boolean(i.has_allergen),
       has_datasheet: Boolean(i.has_datasheet),
       allergen_tags: JSON.parse(i.allergen_tags_json || "[]"),
     }));
-  } else if (dish) {
-    const dTr = await db
-      .prepare("SELECT name FROM dish_i18n WHERE dish_id = ? AND lang = ?")
-      .bind(dish.dish_id, lang)
-      .first();
-    if (dTr) translatedName = dTr.name;
   }
 
+  const baseName = (dish && dish.name_it) || (recipe && recipe.name_it) || raw;
   return {
     ok: true,
     dish: {
       dish_id: dish ? dish.dish_id : null,
       dsu_piatto_id: dish ? dish.dsu_piatto_id : null,
       recipe_code: recipeCode,
-      name_it: (dish && dish.name_it) || (recipe && recipe.name_it) || raw,
-      name: translatedName || (dish && dish.name_it) || (recipe && recipe.name_it) || raw,
+      name_it: baseName,
+      name: baseName,
       has_allergen: recipe ? Boolean(recipe.has_allergen) : null,
       has_datasheet: recipe ? Boolean(recipe.has_datasheet) : null,
       allergen_tags: recipe ? JSON.parse(recipe.allergen_tags_json || "[]") : [],
@@ -1477,7 +1570,10 @@ export async function syncPlacesFromDove(env, force = false) {
 
     const nowMs = Date.now();
     const stmts = [
-      db.prepare("INSERT OR REPLACE INTO sites (site_id, name, is_active) VALUES ('unipi', 'DSU Pisa', 1)"),
+      db.prepare(
+        "INSERT INTO sites (site_id, name, is_active) VALUES ('unipi', 'DSU Pisa', 1) " +
+          "ON CONFLICT(site_id) DO UPDATE SET name = excluded.name, is_active = 1"
+      ),
     ];
     let syncedCount = 0;
 
@@ -1553,6 +1649,11 @@ export async function syncPlacesFromDove(env, force = false) {
 
       // Chiusure / variazioni datate (solo '*' o 'mensa'; 'mensa' vince su '*' a parità di date)
       stmts.push(db.prepare("DELETE FROM closures WHERE canteen_id = ?").bind(canteenId));
+      stmts.push(
+        db
+          .prepare("DELETE FROM translations WHERE entity_type = 'closure' AND entity_id LIKE ?")
+          .bind(`${canteenId}:%`)
+      );
       const overrides = Array.isArray(pl.schedule_overrides) ? pl.schedule_overrides : [];
       const dedup = new Map();
       for (const ov of overrides) {
@@ -1575,6 +1676,18 @@ export async function syncPlacesFromDove(env, force = false) {
             )
             .bind(canteenId, cl.start_date, cl.end_date, cl.status, cl.note_it, cl.note_en, nowMs)
         );
+        if (cl.note_en && String(cl.note_en).trim()) {
+          const clKey = `${canteenId}:${cl.start_date}:${cl.end_date}`;
+          const srcHash = (await sha256Hex(String(cl.note_it || ""))).slice(0, 16);
+          stmts.push(
+            db
+              .prepare(
+                "INSERT OR REPLACE INTO translations (entity_type, entity_id, field, lang, value_type, value, source_hash, source, updated_at_ms) " +
+                  "VALUES ('closure', ?, 'note', 'en', 'text', ?, ?, 'migrated', ?)"
+              )
+              .bind(clKey, String(cl.note_en).trim(), srcHash, nowMs)
+          );
+        }
       }
     }
 
@@ -1726,9 +1839,10 @@ export default {
 
       if (path === "/api/bootstrap" && request.method === "GET") {
         const site = url.searchParams.get("site") || "unipi";
+        const lang = normalizeRequestedLang(url.searchParams.get("lang"));
         const verRow = await db.prepare("SELECT value FROM dataset_meta WHERE key = 'bootstrap_version'").first();
         const version = verRow ? verRow.value : "0";
-        const etag = `"${site}-${version}"`;
+        const etag = lang === BASE_DB_LANG ? `"${site}-${version}"` : `"${site}-${lang}-${version}"`;
         const ifNoneMatch = (request.headers.get("If-None-Match") || "").replace(/^W\//i, "").trim();
         if (ifNoneMatch === etag) {
           return new Response(null, {
@@ -1742,22 +1856,25 @@ export default {
         }
 
         const { dateIso: todayIso } = getRomeNowParts();
-        const [canteens, feste, menu, ratesData] = await Promise.all([
-          loadCanteensPayload(db, site),
-          loadFestePayload(db, site),
+        const [canteens, feste, menu, ratesData, translations] = await Promise.all([
+          loadCanteensPayload(db, site, lang),
+          loadFestePayload(db, site, lang),
           loadMenuPayload(db, site, todayIso, null, dsuBaseUrl),
-          loadRatesPayload(db),
+          loadRatesPayload(db, lang),
+          loadCompactTranslationsBundle(db),
         ]);
         return jsonResponse(
           {
             ok: true,
             version,
             site,
+            lang,
             menu,
             canteens,
             feste,
             rates: ratesData.rates,
             combinations: ratesData.combinations,
+            translations,
           },
           200,
           { ETag: etag, "Cache-Control": "private, max-age=300" }
@@ -1782,14 +1899,30 @@ export default {
 
       if (path === "/api/canteens" && request.method === "GET") {
         const site = url.searchParams.get("site") || "unipi";
-        const [canteens, feste] = await Promise.all([loadCanteensPayload(db, site), loadFestePayload(db, site)]);
-        return jsonResponse({ ok: true, site, canteens, feste });
+        const lang = normalizeRequestedLang(url.searchParams.get("lang"));
+        const [canteens, feste] = await Promise.all([
+          loadCanteensPayload(db, site, lang),
+          loadFestePayload(db, site, lang),
+        ]);
+        return jsonResponse({ ok: true, site, lang, canteens, feste });
       }
 
       if (path === "/api/rates" && request.method === "GET") {
-        const ratesData = await loadRatesPayload(db);
-        const { results: passes } = await db.prepare("SELECT * FROM meal_passes ORDER BY pass_type, meals_count, min_isee").all();
-        return jsonResponse({ ok: true, ...ratesData, meal_passes: passes || [] });
+        const lang = normalizeRequestedLang(url.searchParams.get("lang"));
+        const [ratesData, passesRes, trMap] = await Promise.all([
+          loadRatesPayload(db, lang),
+          db.prepare("SELECT * FROM meal_passes ORDER BY pass_type, meals_count, min_isee").all(),
+          loadTranslationsMap(db, lang, ["meal_pass"]),
+        ]);
+        const mealPasses = (passesRes.results || []).map((p) => {
+          const passKey = buildPassTranslationKey(p);
+          return {
+            ...p,
+            pass_key: passKey,
+            label: lang === BASE_DB_LANG ? p.label_it : trValue(trMap, "meal_pass", passKey, "label", p.label_it),
+          };
+        });
+        return jsonResponse({ ok: true, lang, ...ratesData, meal_passes: mealPasses });
       }
 
       if (path === "/api/user/settings" && request.method === "GET") {
@@ -1800,7 +1933,7 @@ export default {
           .bind(tid)
           .first();
         if (!profile) {
-          return jsonResponse({ ok: true, has_profile: false, lang: tid < 0 ? DEFAULT_LANG : null });
+          return jsonResponse({ ok: true, has_profile: false, lang: tid < 0 ? GROUP_LANG : DEFAULT_LANG });
         }
         const prefs = await db
           .prepare("SELECT preferred_site_id, preferred_canteen_id, isee_rate_id, notify_daily_menu, notify_meal_scope, notify_dish_alerts FROM user_preferences WHERE telegram_id = ?")
@@ -1816,8 +1949,8 @@ export default {
         if (!Number.isFinite(tid)) return jsonResponse({ ok: false, error: "invalid_telegram_id" }, 400);
 
         const nowMs = Date.now();
-        const explicitLang = tid < 0 ? DEFAULT_LANG : normalizeLang(body.lang);
-        const detectedLang = tid < 0 ? DEFAULT_LANG : (normalizeLang(body.detected_lang) || DEFAULT_LANG);
+        const explicitLang = tid < 0 ? GROUP_LANG : normalizeLang(body.lang);
+        const detectedLang = tid < 0 ? GROUP_LANG : (normalizeLang(body.detected_lang) || DEFAULT_LANG);
         const existing = await db.prepare("SELECT lang FROM user_profiles WHERE telegram_id = ?").bind(tid).first();
 
         let finalLang;

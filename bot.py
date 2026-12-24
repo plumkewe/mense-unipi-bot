@@ -474,6 +474,22 @@ CANTEENS_FULL: List[Dict[str, Any]] = []
 CANTEENS: Dict[str, str] = {}
 FESTE: Dict[str, Any] = {}
 RATES: List[Dict[str, Any]] = []
+DB_I18N_MAP: Dict[str, Dict[str, Any]] = {}
+
+
+def tr_db(entity_type: str, entity_id: str, field: str, lang: str, fallback: Any = "") -> Any:
+    """Risolve una traduzione DB dalla cache /api/bootstrap con fallback lang -> en -> fallback."""
+    lang_norm = resolve_lang(lang)
+    if lang_norm == DEFAULT_LANG:
+        return fallback
+    key = f"{entity_type}|{entity_id}|{field}"
+    for cand in (lang_norm, "en"):
+        lang_bucket = DB_I18N_MAP.get(cand)
+        if isinstance(lang_bucket, dict):
+            val = lang_bucket.get(key)
+            if val is not None and val != "":
+                return val
+    return fallback
 
 
 def _index_menu_dish_ids(menu_data: Dict[str, Any]) -> None:
@@ -542,7 +558,7 @@ def seconds_until_next_refresh(
 
 async def refresh_data_from_worker(force: bool = False, bypass_ttl: bool = False) -> bool:
     """Aggiorna menu/mense/feste/tariffe dal Cloudflare Worker (/api/bootstrap)."""
-    global MENU, CANTEENS_FULL, CANTEENS, FESTE, RATES
+    global MENU, CANTEENS_FULL, CANTEENS, FESTE, RATES, DB_I18N_MAP
     global _LAST_DATA_REFRESH_TS, _LAST_DATA_REFRESH_DATE, _LAST_DATA_ATTEMPT_TS, _LAST_DATA_ETAG, _DATA_VERSION
 
     if not ENABLE_WORKER_API:
@@ -567,7 +583,7 @@ async def refresh_data_from_worker(force: bool = False, bypass_ttl: bool = False
         client = get_http_client()
         resp = await client.get(
             f"{CLOUDFLARE_WORKER_URL}/api/bootstrap",
-            params={"site": SITE_ID},
+            params={"site": SITE_ID, "lang": "it"},
             headers=headers,
         )
         if resp.status_code == 304:
@@ -605,6 +621,8 @@ async def refresh_data_from_worker(force: bool = False, bypass_ttl: bool = False
             }
         if isinstance(payload.get("rates"), list):
             RATES = payload["rates"]
+        if isinstance(payload.get("translations"), dict):
+            DB_I18N_MAP = payload["translations"]
         if etag:
             _LAST_DATA_ETAG = etag
         _LAST_DATA_REFRESH_TS = now_mono
@@ -870,8 +888,10 @@ def get_holiday_note(canteen_id: str, date_obj, lang: str = DEFAULT_LANG) -> str
             start_date = datetime.strptime(f_period["start_date"], "%Y-%m-%d").date()
             end_date = datetime.strptime(f_period["end_date"], "%Y-%m-%d").date()
             if start_date <= date_obj <= end_date:
-                note = f_period.get("note_en") if lang_norm == "en" else f_period.get("note_it")
-                return str(note or f_period.get("note_it") or f_period.get("note_en") or "").strip()
+                cl_key = f"{canteen_id}:{f_period['start_date']}:{f_period['end_date']}"
+                fb = f_period.get("note_en") if lang_norm == "en" else f_period.get("note_it")
+                base_note = str(fb or f_period.get("note_it") or f_period.get("note_en") or "").strip()
+                return str(tr_db("closure", cl_key, "note", lang_norm, base_note)).strip()
         except Exception:
             continue
     return ""
@@ -896,12 +916,14 @@ def get_future_closures_text(
             if horizon is not None and start_date > horizon:
                 continue
             status = f_period.get("status", "normal")
-            note = str(
+            cl_key = f"{canteen_id}:{f_period['start_date']}:{f_period['end_date']}"
+            base_note = str(
                 (f_period.get("note_en") if lang_norm == "en" else f_period.get("note_it"))
                 or f_period.get("note_it")
                 or f_period.get("note_en")
                 or ""
             ).strip()
+            note = str(tr_db("closure", cl_key, "note", lang_norm, base_note)).strip()
             if status == "closed":
                 if start_date == end_date:
                     label = (
@@ -2091,8 +2113,9 @@ def build_all_rates_rich_message(
         {"text": t("common.col_red_c", lang_norm), "is_header": True, "align": "center"},
     ]]
     for r in RATES:
+        r_label = str(tr_db("rate", str(r.get("rate_key") or ""), "label", lang_norm, localize_rate_label(r, lang_norm)))
         table_rows.append([
-            {"text": localize_rate_label(r, lang_norm), "align": "left"},
+            {"text": r_label, "align": "left"},
             {"text": format_price(r.get("pasto_completo"), lang_norm), "align": "center"},
             {"text": format_price(r.get("pasto_ridotto_a"), lang_norm), "align": "center"},
             {"text": format_price(r.get("pasto_ridotto_b"), lang_norm), "align": "center"},
@@ -2125,7 +2148,7 @@ def build_all_rates_rich_message(
     ]
 
     fb_rate_lines = [
-        f"{localize_rate_label(r, lang_norm)}: "
+        f"{tr_db('rate', str(r.get('rate_key') or ''), 'label', lang_norm, localize_rate_label(r, lang_norm))}: "
         f"{format_price(r.get('pasto_completo'), lang_norm)} / "
         f"{format_price(r.get('pasto_ridotto_a'), lang_norm)} / "
         f"{format_price(r.get('pasto_ridotto_b'), lang_norm)} / "
@@ -2161,7 +2184,10 @@ def build_rate_rich_message(
     if band.get("scholarship"):
         heading_title = t("rates.scholarship_title", lang_norm)
     else:
-        heading_title = t("rates.band_title", lang_norm, label=str(band.get("original_label") or "").upper())
+        rate_label = str(
+            tr_db("rate", str(band.get("rate_key") or ""), "label", lang_norm, band.get("original_label") or "")
+        ).strip()
+        heading_title = t("rates.band_title", lang_norm, label=rate_label.upper())
 
     blocks: list = [{"type": "heading", "size": 1, "text": heading_title}]
     if isee_val is not None and not band.get("scholarship"):
@@ -2778,12 +2804,14 @@ def _build_closures_notice_table(
         for s_dt, e_dt, f_period in periods:
             period_label = s_dt.strftime("%d/%m") if s_dt == e_dt else f"{s_dt.strftime('%d/%m')} – {e_dt.strftime('%d/%m')}"
             status = f_period.get("status", "normal")
-            note = str(
+            cl_key = f"{cid}:{f_period['start_date']}:{f_period['end_date']}"
+            base_note = str(
                 (f_period.get("note_en") if lang_norm == "en" else f_period.get("note_it"))
                 or f_period.get("note_it")
                 or f_period.get("note_en")
                 or ""
             ).strip()
+            note = str(tr_db("closure", cl_key, "note", lang_norm, base_note)).strip()
             if not note:
                 if status == "closed":
                     note = t("closures_notice.status_closed", lang_norm)
